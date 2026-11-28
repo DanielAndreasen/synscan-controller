@@ -3,6 +3,21 @@
 Controller for Sky-Watcher SynScan mounts (EQMOD protocol over the SynScan
 WiFi adapter).
 
+## Usage
+
+```sh
+synscan-controller connect      # open link (TCP :4030, UDP :11880 fallback),
+                                # push site lat/lon/timezone + local time, show version
+synscan-controller status       # RA/Dec, tracking state+rate, alignment, slewing
+synscan-controller raw ':GR#'   # raw SynScan command passthrough
+synscan-controller disconnect   # close the link
+```
+
+Configuration lives at `~/.config/synscan-controller/config.toml` (honours
+`$XDG_CONFIG_HOME`; override with `--config PATH` or `$SYNSCAN_CONTROLLER_CONFIG`):
+host/port/transport, reply timeout, and the site (latitude, longitude, IANA
+timezone) that is pushed to the mount on every connect.
+
 ## Development
 
 Managed with [uv](https://docs.astral.sh/uv/). Requires Python 3.14 (uv

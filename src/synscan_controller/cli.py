@@ -1,27 +1,214 @@
 """Command-line entry point for synscan-controller.
 
 Also runnable as ``uv run python -m synscan_controller``.
+
+Commands::
+
+    synscan-controller connect      # open link, push site/time, show version
+    synscan-controller disconnect   # close the link
+    synscan-controller status       # RA/Dec, tracking, alignment, slewing
+    synscan-controller raw ':GR#'   # raw SynScan command passthrough
+
+``main(argv, mount_factory=...)`` accepts a factory building a
+:class:`~synscan_controller.link.client.MountClient` from the config —
+tests inject a :class:`~synscan_controller.link.mock_mount.MockMount`.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from .config import Config, ConfigError, load_config
+from .link import (
+    LinkError,
+    MountClient,
+    ProtocolError,
+    build_client,
+    codec,
+)
+
+MountFactory = Callable[[Config], MountClient]
+
+#: Client kept open between commands within one process (used by tests and
+#: by ``connect`` -> ``disconnect`` in the same invocation chain).
+_session: MountClient | None = None
+
+
+def reset_session() -> None:
+    """Drop the process-local session client (used by tests)."""
+    global _session
+    if _session is not None:
+        try:
+            _session.disconnect()
+        except LinkError:
+            pass
+        _session = None
 
 
 def build_parser() -> argparse.ArgumentParser:
-    return argparse.ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="synscan-controller",
         description=(
             "Controller for Sky-Watcher SynScan mounts over the SynScan "
             "WiFi adapter."
         ),
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="config file path (default: ~/.config/synscan-controller/config.toml)",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("connect", help="open the link and push site/time to the mount")
+    sub.add_parser("disconnect", help="close the link to the mount")
+    sub.add_parser(
+        "status", help="show RA/Dec, tracking state+rate, alignment, slewing"
+    )
+    raw = sub.add_parser("raw", help="send a raw SynScan command, e.g. raw ':GR#'")
+    raw.add_argument("command", help="raw command, with or without ':'/'#' delimiters")
+    return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def normalize_raw_command(text: str) -> str:
+    """Strip optional ``:``/``#`` delimiters from a raw CLI command."""
+    body = text.strip()
+    if body.startswith(codec.CMD_PREFIX):
+        body = body[1:]
+    if body.endswith(codec.REPLY_TERMINATOR):
+        body = body[:-1]
+    if not body:
+        raise ProtocolError("empty raw command")
+    return body
+
+
+def _ensure_client(config: Config, factory: MountFactory) -> tuple[MountClient, bool]:
+    """Return (client, owned): reuse the session client, else connect a new one."""
+    global _session
+    if _session is not None and _session.is_connected:
+        return _session, False
+    client = factory(config)
+    client.connect()
+    return client, True
+
+
+def _cmd_connect(config: Config, factory: MountFactory) -> int:
+    global _session
+    if _session is not None and _session.is_connected:
+        print(f"Already connected: {_session.link_description()}")
+        return 0
+    client = factory(config)
+    client.connect()  # pushes site coordinates + local time on every connect
+    _session = client
+    site = config.site
+    print(f"Connected: {client.link_description()}")
+    print(f"Mount version: {client.get_version()}")
+    if client.site is not None:
+        offset = site.utc_offset(client.now())
+        total = int(offset.total_seconds()) // 60
+        sign = "+" if total >= 0 else "-"
+        hours, minutes = divmod(abs(total), 60)
+        tz = f"UTC{sign}{hours:02d}:{minutes:02d}"
+        print(
+            f"Site pushed: lat {site.latitude}, lon {site.longitude}, "
+            f"timezone {site.timezone} ({tz})"
+        )
+        local = site.local_time(client.now())
+        print(f"Local time pushed: {local:%Y-%m-%d %H:%M:%S} ({tz})")
+    return 0
+
+
+def _cmd_disconnect() -> int:
+    global _session
+    if _session is not None and _session.is_connected:
+        description = _session.link_description()
+        _session.disconnect()
+        _session = None
+        print(f"Disconnected: {description}")
+        return 0
+    print("Not connected.")
+    return 1
+
+
+def _cmd_status(config: Config, factory: MountFactory) -> int:
+    client, owned = _ensure_client(config, factory)
+    try:
+        status = client.get_status()
+        ra = codec.format_hms(status.ra_hours)
+        dec = codec.format_dms(status.dec_deg)
+        print(f"Link:      {client.link_description()}")
+        print(f"RA:        {ra} ({status.ra_hours:.4f} h)")
+        print(f"Dec:       {dec} ({status.dec_deg:.4f} deg)")
+        print(
+            f"Tracking:  {status.tracking_mode_name} (mode {status.tracking_mode}), "
+            f"{status.tracking_rate_arcsec_per_sec:.3f} arcsec/s "
+            f"({status.tracking_rate_qas} quarter-arcsec/s)"
+        )
+        alignment = (
+            f"{status.alignment_stars}-star aligned"
+            if status.aligned
+            else "not aligned"
+        )
+        print(f"Alignment: {alignment}")
+        print(f"Slewing:   {'yes' if status.slewing else 'no'}")
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
+def _cmd_raw(config: Config, factory: MountFactory, text: str) -> int:
+    try:
+        body = normalize_raw_command(text)
+    except ProtocolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    client, owned = _ensure_client(config, factory)
+    try:
+        reply = client.send_raw(body)
+    finally:
+        if owned:
+            client.disconnect()
+    print(reply.raw.decode("ascii"))
+    if not reply.ok:
+        code = reply.error_code
+        print(
+            f"mount error !{code:X}: {codec.describe_error(code)}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    mount_factory: MountFactory | None = None,
+    config: Config | None = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    factory: MountFactory = mount_factory or build_client
+    try:
+        cfg = config if config is not None else load_config(args.config)
+    except ConfigError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return 2
+    try:
+        if args.cmd == "connect":
+            return _cmd_connect(cfg, factory)
+        if args.cmd == "disconnect":
+            return _cmd_disconnect()
+        if args.cmd == "status":
+            return _cmd_status(cfg, factory)
+        if args.cmd == "raw":
+            return _cmd_raw(cfg, factory, args.command)
+    except LinkError as e:
+        print(f"link error: {e}", file=sys.stderr)
+        return 1
     parser = build_parser()
-    parser.parse_args(argv)
     parser.print_help()
     return 0
 
