@@ -264,6 +264,7 @@ def test_help_still_works(capsys):
         "track",
         "park",
         "unpark",
+        "discover",
     ):
         assert cmd in out
 

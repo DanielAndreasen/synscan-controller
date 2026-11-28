@@ -22,11 +22,17 @@ Commands::
     synscan-controller park         # stop tracking + slew to home (Az 0, Alt 90),
                                     # wait for arrival (INDI legacy Park vector)
     synscan-controller unpark       # re-enable tracking at the current mode
+    synscan-controller discover [--subnet CIDR]... [--timeout S] [--workers N]
+                                    # scan the LAN for a SynScan endpoint (TCP 4030 /
+                                    # UDP 11880, probe ':V#'); --save writes the found
+                                    # host/port/transport to the config file
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
 :class:`~synscan_controller.link.client.MountClient` from the config —
 tests inject a :class:`~synscan_controller.link.mock_mount.MockMount`.
+``discover`` additionally accepts ``prober=`` / ``subnets=`` so tests can
+fake the LAN scan without any real network I/O.
 """
 
 from __future__ import annotations
@@ -36,10 +42,28 @@ import math
 import sys
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from . import align as align_catalog
-from .config import Config, ConfigError, load_config
+from .config import (
+    TCP_PORT,
+    UDP_PORT,
+    Config,
+    ConfigError,
+    load_config,
+    resolve_config_path,
+    save_config,
+)
+from .discover import (
+    DEFAULT_SCAN_TIMEOUT,
+    DEFAULT_SCAN_WORKERS,
+    LinkProber,
+    Prober,
+    expand_subnet,
+    local_subnets,
+    scan,
+)
 from .link import (
     LinkError,
     MountClient,
@@ -150,6 +174,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser(
         "unpark", help="unpark: re-enable tracking at the current mode (equatorial if off)"
+    )
+    discover = sub.add_parser(
+        "discover",
+        help="scan the LAN for a SynScan endpoint: probe each host on TCP 4030 and "
+        "UDP 11880 with ':V#'; --save writes the found host/port/transport to the "
+        "config file so later commands use it",
+    )
+    discover.add_argument(
+        "--subnet",
+        action="append",
+        default=None,
+        metavar="CIDR",
+        help="subnet to scan, e.g. 192.168.1.0/24 (repeatable; default: the subnets "
+        "of this machine's own network interfaces)",
+    )
+    discover.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_SCAN_TIMEOUT,
+        metavar="SECONDS",
+        help=f"per-probe timeout in seconds (default: {DEFAULT_SCAN_TIMEOUT:g})",
+    )
+    discover.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_SCAN_WORKERS,
+        metavar="N",
+        help=f"parallel probe workers (default: {DEFAULT_SCAN_WORKERS})",
+    )
+    discover.add_argument(
+        "--save",
+        action="store_true",
+        help="write the discovered host/port/transport to the config file "
+        "(~/.config/synscan-controller/config.toml) so later commands use it",
     )
     return parser
 
@@ -553,6 +611,83 @@ def _cmd_unpark(config: Config, factory: MountFactory) -> int:
             client.disconnect()
 
 
+def _cmd_discover(
+    config_path: Path | None,
+    cfg: Config,
+    *,
+    subnet_args: Sequence[str] | None,
+    timeout: float,
+    workers: int,
+    save: bool,
+    prober: Prober | None,
+    subnets: Sequence[str] | None,
+) -> int:
+    """Scan the LAN for a SynScan endpoint; optionally persist it to the config.
+
+    ``subnet_args`` (--subnet) wins over the injected ``subnets`` (tests),
+    which win over auto-detection from the local interfaces.  ``prober``
+    defaults to the real :class:`~.discover.LinkProber`; tests inject a fake.
+    """
+    # Validate BEFORE probing: bad arguments must not scan anything.
+    if not math.isfinite(timeout) or timeout <= 0:
+        print(
+            f"error: invalid --timeout {timeout!r}: must be a positive finite number",
+            file=sys.stderr,
+        )
+        return 2
+    if workers < 1:
+        print(f"error: invalid --workers {workers}: must be >= 1", file=sys.stderr)
+        return 2
+    if subnet_args:
+        selected = list(subnet_args)
+    elif subnets is not None:
+        selected = list(subnets)
+    else:
+        selected = local_subnets()
+    if not selected:
+        print(
+            "error: no subnets to scan (none detected on the local interfaces); "
+            "pass --subnet CIDR, e.g. --subnet 192.168.1.0/24",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        hosts: list[str] = []
+        for subnet in selected:
+            hosts.extend(expand_subnet(subnet))
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    active_prober: Prober = prober if prober is not None else LinkProber()
+    ports_desc = ", ".join(f"{label}:{port}" for label, port in (("tcp", TCP_PORT), ("udp", UDP_PORT)))
+    print(
+        f"Scanning {len(hosts)} host(s) on {', '.join(selected)} "
+        f"({ports_desc}, timeout {timeout:g}s, {workers} workers)..."
+    )
+    found = scan(hosts, active_prober, timeout=timeout, workers=workers)
+    if not found:
+        print("No SynScan endpoint found.")
+        return 1
+    for d in found:
+        print(
+            f"Found SynScan mount: {d.host}:{d.port} ({d.transport}), "
+            f"dialect {d.dialect}, firmware version {d.version}"
+        )
+    if save:
+        best = found[0]  # scan order: by host, tcp before udp
+        if best.transport == "udp":
+            updated = replace(cfg, host=best.host, udp_port=best.port, transport="udp")
+        else:
+            updated = replace(cfg, host=best.host, port=best.port, transport="tcp")
+        path = save_config(updated, resolve_config_path(config_path))
+        print(
+            f"Saved to {path}: host = {updated.host}, port = {updated.port}, "
+            f"udp_port = {updated.udp_port}, transport = {updated.transport} "
+            "(later commands will use this endpoint)"
+        )
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -562,6 +697,8 @@ def main(
     slew_timeout: float = 300.0,
     input_fn: Callable[[str], str] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
+    prober: Prober | None = None,
+    subnets: Sequence[str] | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     factory: MountFactory = mount_factory or build_client
@@ -616,6 +753,17 @@ def main(
             )
         if args.cmd == "unpark":
             return _cmd_unpark(cfg, factory)
+        if args.cmd == "discover":
+            return _cmd_discover(
+                args.config,
+                cfg,
+                subnet_args=args.subnet,
+                timeout=args.timeout,
+                workers=args.workers,
+                save=args.save,
+                prober=prober,
+                subnets=subnets,
+            )
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
         return 1
