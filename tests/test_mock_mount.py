@@ -222,3 +222,60 @@ class TestMockGoto:
         mount.connect()
         with pytest.raises(MountError, match="motor not stopped"):
             mount.send(b"MS")
+
+
+class TestMockNudgeStop:
+    """MockMount emulates the :P motor passthrough (nudge) and :M abort
+    (stop) in both firmware dialects, with dialect-correct ack framing."""
+
+    def test_v4_passthrough_variable_starts_manual_slew(self):
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        reply = mount.send_raw(b"P\x03\x11\x06\x02\x58\x00\x00")  # N @ 150 arcsec/s
+        assert reply.ok and reply.raw == b"=#"  # v4 ack framing
+        assert mount.slewing
+        assert mount.nudges == [("N", 3, 600)]
+        # a manual nudge does NOT auto-arrive: :L# keeps answering 1
+        assert mount.send(b"L") == "1"
+        assert mount.send(b"L") == "1"
+        assert mount.slewing
+
+    def test_v3_passthrough_bare_ack(self):
+        mount = MockMount(firmware="v3", version="03390A")
+        mount.connect()
+        reply = mount.send_raw(b"P\x02\x10\x24\x06\x00\x00\x00")  # W fixed rate 6
+        assert reply.ok and reply.raw == b"#"  # v3 bare ack
+        assert mount.slewing
+        assert mount.nudges == [("W", 2, 6)]
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_rate_zero_passthrough_stops_the_axis(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A")
+        mount.connect()
+        mount.send(b"P\x03\x11\x06\x02\x58\x00\x00")  # nudge N
+        assert mount.slewing
+        ack = mount.send_raw(b"P\x02\x11\x25\x00\x00\x00\x00")  # rate 0 on Dec axis
+        assert ack.ok
+        assert not mount.slewing
+        assert mount.send(b"L") == "0"
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_abort_command_m_aborts_any_slew(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A", slew_polls=100)
+        mount.connect()
+        mount.goto(12.5, 45.5)  # goto slew in progress
+        assert mount.slewing
+        ack = mount.send_raw(b"M")
+        assert ack.ok and ack.raw == (b"#" if firmware == "v3" else b"=#")
+        assert not mount.slewing
+        assert mount.send(b"L") == "0"
+
+    def test_v4_abort_does_not_collide_with_ms_goto(self):
+        mount = MockMount(firmware="v4", slew_polls=2)
+        mount.connect()
+        mount.send(b"Sr12:30:00")
+        mount.send(b"Sd+45*30'00")
+        assert mount.send(b"MS") == ""  # :MS# still starts a goto
+        assert mount.slewing
+        mount.send(b"M")  # :M# aborts it
+        assert not mount.slewing

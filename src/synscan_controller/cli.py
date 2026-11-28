@@ -10,6 +10,11 @@ Commands::
     synscan-controller goto 12.5 45.5  # slew to RA 12.5 h, Dec +45.5 deg
     synscan-controller align 2      # 2-star alignment: slew to each star, user
                                     # centers it and confirms, then sync
+    synscan-controller nudge N [2]  # directional slew (N/S/E/W) for centering,
+                                    # optionally held for N seconds then stopped;
+                                    # --rate sets the speed in arcsec/s
+    synscan-controller stop         # immediately halt all motion (aborts any
+                                    # slew/goto)
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
@@ -20,7 +25,9 @@ tests inject a :class:`~synscan_controller.link.mock_mount.MockMount`.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -33,6 +40,7 @@ from .link import (
     build_client,
     codec,
 )
+from .link.client import DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC
 
 MountFactory = Callable[[Config], MountClient]
 
@@ -90,6 +98,29 @@ def build_parser() -> argparse.ArgumentParser:
     align_cmd.add_argument(
         "stars", type=int, choices=(1, 2, 3), help="number of alignment stars (1, 2 or 3)"
     )
+    nudge = sub.add_parser(
+        "nudge",
+        help="directional slew (nudge) for centering: N, S, E or W at a settable "
+        "rate; with SECONDS the slew is held that long, then stopped automatically",
+    )
+    nudge.add_argument("direction", help="nudge direction: N, S, E or W (case-insensitive)")
+    nudge.add_argument(
+        "seconds",
+        nargs="?",
+        type=float,
+        default=None,
+        help="hold the slew for this many seconds, then stop automatically "
+        "(default: slew until 'stop', a goto, or another nudge)",
+    )
+    nudge.add_argument(
+        "--rate",
+        type=float,
+        default=DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC,
+        metavar="ARCSEC/S",
+        help=f"slew rate in arcsec/s (default: {DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC}, "
+        "~1x sidereal; protocol max 16383.75)",
+    )
+    sub.add_parser("stop", help="immediately halt all motion (aborts any in-progress slew/goto)")
     return parser
 
 
@@ -342,6 +373,61 @@ def _cmd_align(
             client.disconnect()
 
 
+def _cmd_nudge(
+    config: Config,
+    factory: MountFactory,
+    direction_text: str,
+    seconds: float | None,
+    rate: float,
+    *,
+    sleep_fn: Callable[[float], None],
+) -> int:
+    # Validate BEFORE connecting: invalid arguments must not send anything.
+    try:
+        direction = codec.coerce_slew_direction(direction_text)
+    except ProtocolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
+        print(
+            f"error: invalid seconds {seconds!r}: must be a positive finite number",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        codec.validate_slew_rate(rate)
+    except ProtocolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    client, owned = _ensure_client(config, factory)
+    try:
+        hold = f" for {seconds:g} s" if seconds is not None else " (until 'stop')"
+        print(
+            f"Nudging {direction.value} at {rate:.3f} arcsec/s "
+            f"({client.dialect_name} protocol){hold}..."
+        )
+        client.nudge(direction, rate_arcsec_per_sec=rate, seconds=seconds, sleep=sleep_fn)
+        if seconds is not None:
+            print(f"Stopped after {seconds:g} s.")
+        print(f"Slewing:   {'yes' if client.is_slewing() else 'no'}")
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
+def _cmd_stop(config: Config, factory: MountFactory) -> int:
+    client, owned = _ensure_client(config, factory)
+    try:
+        client.stop()  # :M# abort + rate-0 :P on both axes, in the detected dialect
+        print("Stopped: aborted any slew/goto and halted both axes.")
+        print(f"Slewing:   {'yes' if client.is_slewing() else 'no'}")
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -350,6 +436,7 @@ def main(
     slew_poll_interval: float = 1.0,
     slew_timeout: float = 300.0,
     input_fn: Callable[[str], str] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     factory: MountFactory = mount_factory or build_client
@@ -385,6 +472,17 @@ def main(
                 timeout=slew_timeout,
                 input_fn=input_fn if input_fn is not None else input,
             )
+        if args.cmd == "nudge":
+            return _cmd_nudge(
+                cfg,
+                factory,
+                args.direction,
+                args.seconds,
+                args.rate,
+                sleep_fn=sleep_fn if sleep_fn is not None else time.sleep,
+            )
+        if args.cmd == "stop":
+            return _cmd_stop(cfg, factory)
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
         return 1

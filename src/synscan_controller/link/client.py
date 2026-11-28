@@ -17,6 +17,7 @@ using the commands of the detected dialect.
 
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -25,12 +26,15 @@ from datetime import UTC, datetime, timedelta
 
 from ..config import Config, SiteConfig
 from . import codec
-from .codec import Dialect, ProtocolDialect, Reply
+from .codec import Dialect, ProtocolDialect, Reply, SlewDirection
 from .errors import LinkTimeout, MountError, NotConnectedError
 from .transport import Transport, make_transport
 
 #: Tracking modes reported by the tracking-mode query (both dialects).
 TRACKING_MODES = {0: "off", 1: "alt-az", 2: "equatorial", 3: "PEC"}
+
+#: Default nudge (directional slew) rate: ~1x sidereal, gentle for centering.
+DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC = 15.041
 
 
 @dataclass(frozen=True)
@@ -218,6 +222,54 @@ class MountClient(ABC):
         """
         codec.validate_ra_dec(ra_hours, dec_deg)
         self._d().sync_target(self.send, ra_hours=ra_hours, dec_deg=dec_deg)
+
+    # -- nudge (directional slew) + stop --------------------------------------
+
+    def nudge(
+        self,
+        direction: SlewDirection | str,
+        *,
+        rate_arcsec_per_sec: float = DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC,
+        seconds: float | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Start a directional slew (nudge) for centering, e.g. ``nudge("N")``.
+
+        Semantics (documented): the slew runs at ``rate_arcsec_per_sec``
+        (default ~sidereal) until it is stopped — by :meth:`stop`, a
+        :meth:`goto`, or another nudge.  If ``seconds`` is given, the slew
+        is *held* for that many seconds and then stopped automatically (a
+        "pulse"), sleeping via ``sleep`` (injectable for tests).
+
+        Sends the ``:P`` motor-passthrough command of the detected dialect
+        (same bytes in v3 and v4; see :mod:`.codec`).  Direction, rate and
+        ``seconds`` are all validated *before* anything is sent; violations
+        raise :class:`~.codec.ProtocolError` and leave the mount untouched.
+        """
+        direction = codec.coerce_slew_direction(direction)
+        codec.validate_slew_rate(rate_arcsec_per_sec)
+        if seconds is not None and (
+            not isinstance(seconds, (int, float))
+            or isinstance(seconds, bool)
+            or not math.isfinite(seconds)
+            or seconds <= 0
+        ):
+            raise codec.ProtocolError(
+                f"seconds must be a positive finite number, got {seconds!r}"
+            )
+        self._d().start_slew(self.send, direction=direction, rate_arcsec_per_sec=rate_arcsec_per_sec)
+        if seconds is not None:
+            sleep(seconds)
+            self.stop()
+
+    def stop(self) -> None:
+        """Immediately halt all motion.
+
+        Aborts any in-progress slew — including a running goto — by sending
+        the dialect's stop sequence: ``:M#`` (Cancel GOTO / abort) plus a
+        rate-0 ``:P`` on each motor axis (both dialects, same bytes).
+        """
+        self._d().stop_motion(self.send)
 
     def wait_for_arrival(
         self, *, poll_interval: float = 1.0, timeout: float = 300.0
