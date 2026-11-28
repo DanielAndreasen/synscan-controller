@@ -15,6 +15,10 @@ The mock
 * answers the standard command set of its firmware dialect from its
   mutable state (``ra_hours``, ``dec_deg``, ``tracking_rate_qas``,
   ``tracking_mode``, ``alignment_stars``, ``slewing``, ``version``);
+* emulates goto: the goto command of its dialect (v3 ``:rXXXXXXXX,XXXXXXXX#``,
+  v4 ``:Sr…#`` + ``:Sd…#`` + ``:MS#``) starts a slew (``slewing=True``), and
+  arrival is reported by the slewing query (``:L#``) only after
+  ``slew_polls`` polls, at which point the position snaps to the target;
 * records the site/time pushed by ``connect()`` in :attr:`site_state`;
 * is scriptable: ``script={b"GR": "=12:34:56#"}`` overrides a reply — the
   value may be a full raw reply (``=...#`` / ``!...#``), a bare payload
@@ -96,6 +100,7 @@ class MockMount(MountClient):
         tracking_mode: int = 2,  # equatorial
         alignment_stars: int = 0,
         slewing: bool = False,
+        slew_polls: int = 2,
         fail_open: LinkError | None = None,
     ) -> None:
         super().__init__(site=site, clock=clock, protocol=protocol)
@@ -113,6 +118,11 @@ class MockMount(MountClient):
         self.tracking_mode = tracking_mode
         self.alignment_stars = alignment_stars
         self.slewing = slewing
+        #: How many ``:L#`` queries answer "1" before the mock reports arrival.
+        self.slew_polls = slew_polls
+        self._target_ra = ra_hours
+        self._target_dec = dec_deg
+        self._slew_remaining = slew_polls if slewing else 0
         self.fail_open = fail_open
         #: Raw command bytes sent by the client (``:GR#`` etc.).
         self.sent: list[bytes] = []
@@ -155,6 +165,26 @@ class MockMount(MountClient):
     def link_description(self) -> str:
         return f"mock://mount/{self.firmware}"
 
+    # -- goto / slew emulation ------------------------------------------------
+
+    def _start_slew(self, ra_hours: float, dec_deg: float) -> None:
+        self._target_ra = ra_hours
+        self._target_dec = dec_deg
+        self.slewing = True
+        self._slew_remaining = self.slew_polls
+
+    def _poll_slew(self) -> bool:
+        """Answer one slewing query (``:L#``); emulate arrival after
+        ``slew_polls`` polls by snapping the position to the goto target."""
+        if not self.slewing:
+            return False
+        if self._slew_remaining > 0:
+            self._slew_remaining -= 1
+            return True
+        self.slewing = False
+        self.ra_hours, self.dec_deg = self._target_ra, self._target_dec
+        return False
+
     # -- scriptable reply dispatch ------------------------------------------
 
     def _reply_for(self, command: bytes) -> bytes:
@@ -176,7 +206,15 @@ class MockMount(MountClient):
         if command == codec.V3_CMD_ALIGNMENT:
             return _bare(chr(1 if self.alignment_stars > 0 else 0))
         if command == codec.V3_CMD_SLEWING:
-            return _bare("1" if self.slewing else "0")
+            return _bare("1" if self._poll_slew() else "0")
+        if command.startswith(codec.V3_CMD_GOTO_PRECISE) and len(command) == 18:
+            # :r<ra 8 hex>,<dec 8 hex># — precise GOTO RA/DEC, bare '#' ack
+            try:
+                ra, dec = codec.parse_ra_dec_hex_precise(command[1:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            self._start_slew(ra, dec)
+            return _bare("")
         if command.startswith(codec.V3_CMD_SET_LOCATION) and len(command) == 9:
             self.site_state["location_bytes"] = command[1:]
             lat_d, lat_m, lat_s, ns, lon_d, lon_m, lon_s, ew = command[1:]
@@ -204,6 +242,24 @@ class MockMount(MountClient):
     def _reply_v4(self, command: bytes) -> bytes:
         if command == codec.CMD_VERSION:
             return _ok(self.version)
+        if command.startswith(codec.V4_CMD_SET_TARGET_RA) and len(command) > 2:
+            # :SrHH:MM:SS# — stage the goto target RA
+            try:
+                self._target_ra = codec.parse_hms(command[2:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            return _ok("")
+        if command.startswith(codec.V4_CMD_SET_TARGET_DEC) and len(command) > 2:
+            # :Sd±DD*MM'SS# — stage the goto target Dec
+            try:
+                self._target_dec = codec.parse_dms(command[2:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            return _ok("")
+        if command == codec.V4_CMD_GOTO:
+            # :MS# — slew to the staged :Sr/:Sd target
+            self._start_slew(self._target_ra, self._target_dec)
+            return _ok("")
         if command == codec.V4_CMD_RA:
             return _ok(codec.format_hms(self.ra_hours))
         if command == codec.V4_CMD_DEC:
@@ -215,7 +271,7 @@ class MockMount(MountClient):
         if command == codec.V4_CMD_ALIGNMENT:
             return _ok(str(self.alignment_stars))
         if command == codec.V4_CMD_SLEWING:
-            return _ok("1" if self.slewing else "0")
+            return _ok("1" if self._poll_slew() else "0")
         if command.startswith(b"W"):
             self.site_state["longitude"] = command[1:].decode("ascii")
             return _ok("")

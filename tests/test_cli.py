@@ -252,5 +252,95 @@ def test_help_still_works(capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "usage: synscan-controller" in out
-    for cmd in ("connect", "disconnect", "status", "raw"):
+    for cmd in ("connect", "disconnect", "status", "raw", "goto"):
         assert cmd in out
+
+
+class TestGoto:
+    def test_goto_v4_reports_slew_start_and_arrival(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4", slew_polls=2)
+        rc = cli.main(
+            ["--config", config_path, "goto", "12.5", "45.5"],
+            mount_factory=make_factory(mount),
+            slew_poll_interval=0,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Slewing to RA 12:30:00 (12.5000 h), Dec +45*30'00 (45.5000 deg)" in out
+        assert "Arrived:   RA 12:30:00 (12.5000 h), Dec +45*30'00 (45.5000 deg)" in out
+        assert "Slewing:   no" in out
+        # v4 ASCII goto sequence on the wire (stage RA, stage Dec, :MS# slew)
+        i = mount.sent.index(b":Sr12:30:00#")
+        assert mount.sent[i : i + 3] == [b":Sr12:30:00#", b":Sd+45*30'00#", b":MS#"]
+
+    def test_goto_v3_sends_precise_hex_goto(self, config_path, capsys):
+        mount = MockMount(
+            site=SITE, clock=fixed_clock, firmware="v3", version="03390A", slew_polls=2
+        )
+        rc = cli.main(
+            ["--config", config_path, "goto", "12", "0"],
+            mount_factory=make_factory(mount),
+            slew_poll_interval=0,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Slewing to RA 12:00:00 (12.0000 h), Dec +00*00'00 (0.0000 deg)" in out
+        assert "Arrived:" in out
+        # v3 hex: single precise GOTO command :rXXXXXXXX,XXXXXXXX#
+        assert b":r80000000,00000000#" in mount.sent
+
+    def test_goto_accepts_boundary_coordinates(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4", slew_polls=0)
+        rc = cli.main(
+            ["--config", config_path, "goto", "24", "90"],
+            mount_factory=make_factory(mount),
+            slew_poll_interval=0,
+        )
+        assert rc == 0
+        assert capsys.readouterr().out != ""
+        assert b":Sr00:00:00#" in mount.sent  # 24 h wraps to 0 h
+        assert b":Sd+90*00'00#" in mount.sent
+
+    def test_status_shows_slewing_while_goto_is_running(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4", slew_polls=5)
+        factory = make_factory(mount)
+        assert cli.main(["--config", config_path, "connect"], mount_factory=factory) == 0
+        mount.goto(12.5, 45.5)  # start a slew on the session client
+        capsys.readouterr()
+        rc = cli.main(["--config", config_path, "status"], mount_factory=factory)
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Slewing:   yes" in out
+        # once the mount reports arrival, status shows it again
+        mount.wait_for_arrival(poll_interval=0, timeout=10)
+        rc = cli.main(["--config", config_path, "status"], mount_factory=factory)
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Slewing:   no" in out
+
+    @pytest.mark.parametrize("ra", ["25", "-1", "24.5", "abc", "nan"])
+    def test_goto_rejects_invalid_ra_before_anything_is_sent(self, config_path, capsys, ra):
+        mount = MockMount(site=SITE, clock=fixed_clock)
+        rc = cli.main(
+            ["--config", config_path, "goto", ra, "0"], mount_factory=make_factory(mount)
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "error:" in captured.err
+        assert "RA" in captured.err
+        assert captured.out == ""
+        assert mount.sent == []  # not even the connect handshake was sent
+        assert mount.connect_count == 0
+
+    @pytest.mark.parametrize("dec", ["91", "-90.5", "abc", "inf"])
+    def test_goto_rejects_invalid_dec_before_anything_is_sent(self, config_path, capsys, dec):
+        mount = MockMount(site=SITE, clock=fixed_clock)
+        rc = cli.main(
+            ["--config", config_path, "goto", "12.5", dec], mount_factory=make_factory(mount)
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "error:" in captured.err
+        assert "Dec" in captured.err
+        assert mount.sent == []
+        assert mount.connect_count == 0

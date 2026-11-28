@@ -444,3 +444,88 @@ class TestErrorDescriptions:
     def test_unknown_code(self):
         assert codec.describe_error(99) == "unknown error"
         assert codec.describe_error(None) == "unknown error"
+
+
+class TestGotoCommandBuilders:
+    """Goto command builders per dialect.
+
+    v3 (SSAP-F-160414V1-EN "GOTO precise RA/DEC"; INDI synscandriver.cpp
+    ``snprintf(cmd, SYN_RES, "r%08X,%08X", n1, n2)``): a single
+    ``:rXXXXXXXX,XXXXXXXX#`` command with 32-bit hex fractions of a
+    revolution; negative Dec is wrapped by +360 deg (INDI: ``dec + 360``).
+
+    v4 (ASCII dialect, NexStar-style command family that the v4-era
+    firmware speaks): stage the target with ``:SrHH:MM:SS#`` and
+    ``:Sd±DD*MM'SS#``, then slew to it with ``:MS#``.
+    """
+
+    def test_validate_ra_dec_accepts_boundaries(self):
+        codec.validate_ra_dec(0.0, -90.0)
+        codec.validate_ra_dec(24.0, 90.0)  # 24 h == 0 h, still in range
+        codec.validate_ra_dec(12.5, 45.5)
+
+    @pytest.mark.parametrize("ra", [-0.1, 24.1, float("nan"), float("inf")])
+    def test_validate_ra_rejects_out_of_range(self, ra):
+        with pytest.raises(ProtocolError, match="RA"):
+            codec.validate_ra_dec(ra, 0.0)
+
+    @pytest.mark.parametrize("dec", [-90.5, 90.5, float("nan"), float("inf")])
+    def test_validate_dec_rejects_out_of_range(self, dec):
+        with pytest.raises(ProtocolError, match="Dec"):
+            codec.validate_ra_dec(0.0, dec)
+
+    def test_cmd_goto_v3_exact_bytes(self):
+        # 12 h = half a revolution = 0x80000000; Dec 0 deg = 0x00000000
+        assert codec.cmd_goto_v3(12.0, 0.0) == b"r80000000,00000000"
+        # 6 h = quarter revolution; Dec +90 deg = quarter revolution
+        assert codec.cmd_goto_v3(6.0, 90.0) == b"r40000000,40000000"
+        # negative Dec wraps by +360 deg: -90 deg -> 270 deg -> 0xC0000000
+        assert codec.cmd_goto_v3(0.0, -90.0) == b"r00000000,C0000000"
+        # 24 h wraps to 0 h
+        assert codec.cmd_goto_v3(24.0, 0.0) == b"r00000000,00000000"
+
+    def test_cmd_goto_v3_on_the_wire(self):
+        assert codec.encode_command(codec.cmd_goto_v3(12.0, 0.0)) == b":r80000000,00000000#"
+
+    def test_cmd_goto_v3_rejects_invalid_coordinates(self):
+        with pytest.raises(ProtocolError):
+            codec.cmd_goto_v3(25.0, 0.0)
+        with pytest.raises(ProtocolError):
+            codec.cmd_goto_v3(0.0, -91.0)
+
+    def test_v4_target_setters_exact_bytes(self):
+        assert codec.cmd_set_target_ra_v4(12.5) == b"Sr12:30:00"
+        assert codec.cmd_set_target_ra_v4(24.0) == b"Sr00:00:00"  # 24 h == 0 h
+        assert codec.cmd_set_target_dec_v4(45.5) == b"Sd+45*30'00"
+        assert codec.cmd_set_target_dec_v4(-45.5) == b"Sd-45*30'00"
+        assert codec.cmd_set_target_dec_v4(90.0) == b"Sd+90*00'00"
+
+    def test_v4_target_setters_reject_invalid_coordinates(self):
+        with pytest.raises(ProtocolError):
+            codec.cmd_set_target_ra_v4(24.5)
+        with pytest.raises(ProtocolError):
+            codec.cmd_set_target_dec_v4(91.0)
+
+    def test_v4_goto_command_letter(self):
+        assert codec.V4_CMD_GOTO == b"MS"
+        assert codec.encode_command(codec.V4_CMD_GOTO) == b":MS#"
+
+    def test_dialect_goto_target_v3_sends_single_precise_command(self):
+        sent: list[bytes] = []
+
+        def record(body: bytes) -> str:
+            sent.append(body)
+            return ""
+
+        codec.DIALECTS[Dialect.V3].goto_target(record, ra_hours=12.0, dec_deg=0.0)
+        assert sent == [b"r80000000,00000000"]
+
+    def test_dialect_goto_target_v4_stages_target_then_slews(self):
+        sent: list[bytes] = []
+
+        def record(body: bytes) -> str:
+            sent.append(body)
+            return ""
+
+        codec.DIALECTS[Dialect.V4].goto_target(record, ra_hours=12.5, dec_deg=-45.5)
+        assert sent == [b"Sr12:30:00", b"Sd-45*30'00", b"MS"]

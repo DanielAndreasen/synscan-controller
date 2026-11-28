@@ -173,3 +173,52 @@ class TestRecording:
         with pytest.raises(LinkUnreachable):
             mount.connect()
         assert not mount.is_connected
+
+
+class TestMockGoto:
+    """MockMount emulates the goto sequence of both dialects: the slew starts
+    on the goto command and arrival is reported after ``slew_polls`` slewing
+    queries (``:L#``)."""
+
+    def test_v4_stage_target_then_slew(self):
+        mount = MockMount(firmware="v4", slew_polls=2)
+        mount.connect()
+        assert mount.send(b"Sr12:30:00") == ""
+        assert mount.send(b"Sd-45*30'00") == ""
+        assert not mount.slewing  # staging alone does not slew
+        assert mount.send(b"MS") == ""
+        assert mount.slewing
+        assert mount.send(b"L") == "1"
+        assert mount.send(b"L") == "1"
+        assert mount.send(b"L") == "0"  # arrival reported
+        assert not mount.slewing
+        assert mount.ra_hours == pytest.approx(12.5)
+        assert mount.dec_deg == pytest.approx(-45.5)
+
+    def test_v3_precise_goto_command(self):
+        mount = MockMount(firmware="v3", slew_polls=1)
+        mount.connect()
+        reply = mount.send_raw(b"r80000000,40000000")  # RA 12 h, Dec +90 deg
+        assert reply.ok and reply.raw == b"#"  # bare ack
+        assert mount.slewing
+        assert mount.send(b"L") == "1"
+        assert mount.send(b"L") == "0"
+        assert not mount.slewing
+        assert mount.ra_hours == pytest.approx(12.0, abs=1e-6)
+        assert mount.dec_deg == pytest.approx(90.0, abs=1e-4)
+
+    def test_slew_polls_zero_arrives_on_first_query(self):
+        mount = MockMount(firmware="v4", slew_polls=0)
+        mount.connect()
+        mount.send(b"Sr12:30:00")
+        mount.send(b"Sd+45*30'00")
+        mount.send(b"MS")
+        assert mount.send(b"L") == "0"
+        assert mount.ra_hours == pytest.approx(12.5)
+        assert mount.dec_deg == pytest.approx(45.5)
+
+    def test_goto_error_reply_raises(self):
+        mount = MockMount(firmware="v4", script={b"MS": "!2"})
+        mount.connect()
+        with pytest.raises(MountError, match="motor not stopped"):
+            mount.send(b"MS")

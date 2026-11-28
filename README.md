@@ -9,6 +9,7 @@ WiFi adapter).
 synscan-controller connect      # open link (TCP :4030, UDP :11880 fallback),
                                 # push site lat/lon/timezone + local time, show version
 synscan-controller status       # RA/Dec, tracking state+rate, alignment, slewing
+synscan-controller goto 12.5 45.5  # slew to RA 12.5 h, Dec +45.5 deg (waits for arrival)
 synscan-controller raw ':GR#'   # raw SynScan command passthrough
 synscan-controller disconnect   # close the link
 ```
