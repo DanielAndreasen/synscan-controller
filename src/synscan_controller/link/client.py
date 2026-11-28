@@ -208,6 +208,17 @@ class MountClient(ABC):
         codec.validate_ra_dec(ra_hours, dec_deg)
         self._d().goto_target(self.send, ra_hours=ra_hours, dec_deg=dec_deg)
 
+    def sync(self, ra_hours: float, dec_deg: float) -> None:
+        """Sync the mount on an object the user has centered (J2000 RA/Dec).
+
+        Sends the sync command of the detected dialect — v3: a single
+        precise ``:sXXXXXXXX,XXXXXXXX#``; v4: ``:Sr…#`` + ``:Sd…#`` +
+        ``:CM#`` (reply ``=0#`` on success).  Used by the CLI ``align``
+        procedure after the user confirms the star is centered.
+        """
+        codec.validate_ra_dec(ra_hours, dec_deg)
+        self._d().sync_target(self.send, ra_hours=ra_hours, dec_deg=dec_deg)
+
     def wait_for_arrival(
         self, *, poll_interval: float = 1.0, timeout: float = 300.0
     ) -> MountStatus:

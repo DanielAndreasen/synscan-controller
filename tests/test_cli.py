@@ -252,7 +252,7 @@ def test_help_still_works(capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "usage: synscan-controller" in out
-    for cmd in ("connect", "disconnect", "status", "raw", "goto"):
+    for cmd in ("connect", "disconnect", "status", "raw", "goto", "align"):
         assert cmd in out
 
 
