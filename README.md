@@ -4,8 +4,9 @@
 
 Headless CLI controller for **Sky-Watcher SynScan GoTo mounts** over the
 **SynScan WiFi adapter** on the LAN. It speaks the SynScan serial protocol
-through the adapter's network bridge — TCP :4030 (primary) / UDP :11880
-(fallback) — and auto-detects the mount's protocol dialect (v3 hex / v4
+through the adapter's network bridge — TCP :4030 (primary, AP mode) /
+TCP :11882 (station/LAN mode) / UDP :11880 (fallback) — and auto-detects
+the mount's protocol dialect (v3 hex / v4
 ASCII) at connect time. No handset, no GUI: discover the mount on the LAN,
 connect, slew, align, track and park from the shell or a script.
 
@@ -62,7 +63,7 @@ Global option: `--config PATH` selects the config file (default:
 
 | Command | What it does |
 |---|---|
-| `discover` | scan the LAN for a SynScan endpoint (probe TCP :4030 / UDP :11880 with `:V#`) |
+| `discover` | scan the LAN for a SynScan endpoint (probe TCP :4030, TCP :11882, UDP :11880 with `:V#`) |
 | `connect` | open the link, auto-detect the dialect, push site + local time, show version |
 | `status` | RA/Dec, tracking mode+rate, parked state, alignment, slewing |
 | `goto RA DEC` | slew to equatorial coordinates (RA in hours, Dec in degrees), wait for arrival |
@@ -85,8 +86,8 @@ synscan-controller discover --timeout 2 --workers 128
 synscan-controller discover --save                   # write the found endpoint to the config
 ```
 
-Probes every host on the selected subnets on **TCP :4030 and UDP :11880**
-with the version query `:V#`; a host counts as a mount when the reply is
+Probes every host on the selected subnets on **TCP :4030, TCP :11882
+(station/LAN mode) and UDP :11880** with the version query `:V#`; a host counts as a mount when the reply is
 well-formed (the reply shape also yields the dialect and firmware version).
 Default subnets come from this machine's own network interfaces
 (`ip -j addr`, with an ioctl fallback); `--subnet CIDR` overrides them

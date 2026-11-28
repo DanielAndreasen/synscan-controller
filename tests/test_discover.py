@@ -48,12 +48,19 @@ class FakeProber:
     ) -> None:
         self.answers = answers or {}
         self.calls: list[tuple[str, str, int, float]] = []
+        self._answered: set[tuple[str, str]] = set()
 
     def probe(
         self, host: str, *, transport: str, port: int, timeout: float
     ) -> DiscoveredMount | None:
         self.calls.append((host, transport, port, timeout))
-        return self.answers.get((host, transport))
+        # a real host answers on one port only: answer the first probe per
+        # (host, transport), stay silent on the rest
+        key = (host, transport)
+        if key in self.answers and key not in self._answered:
+            self._answered.add(key)
+            return self.answers[key]
+        return None
 
 
 class ExplodingProber:
@@ -171,10 +178,12 @@ class TestScan:
         prober = FakeProber({("10.0.0.4", "tcp"): make_found("10.0.0.4")})
         found = scan(self.HOSTS, prober, timeout=0.5, workers=8)
         assert found == [make_found("10.0.0.4")]
-        # every host probed on both tcp:4030 and udp:11880, timeout passed through
-        assert len(prober.calls) == len(self.HOSTS) * 2
-        assert all(call[2:] == (4030, 0.5) for call in prober.calls if call[1] == "tcp")
-        assert all(call[2:] == (11880, 0.5) for call in prober.calls if call[1] == "udp")
+        # every host probed on tcp:4030, tcp:11882 and udp:11880, timeout passed through
+        assert len(prober.calls) == len(self.HOSTS) * 3
+        tcp_ports = [call[2] for call in prober.calls if call[1] == "tcp"]
+        assert sorted(tcp_ports) == [4030] * len(self.HOSTS) + [11882] * len(self.HOSTS)
+        assert all(call[3] == 0.5 for call in prober.calls)
+        assert all(call[2] == 11880 for call in prober.calls if call[1] == "udp")
 
     def test_not_found(self):
         prober = FakeProber()
@@ -304,7 +313,7 @@ class TestDiscoverCli:
         )
         out = capsys.readouterr().out
         assert rc == 0
-        assert "Scanning 6 host(s) on 10.0.0.0/29 (tcp:4030, udp:11880" in out
+        assert "Scanning 6 host(s) on 10.0.0.0/29 (tcp:4030, tcp:11882, udp:11880" in out
         assert "Found SynScan mount: 10.0.0.4:4030 (tcp), dialect v4, firmware version 4.37.7" in out
 
     def test_discover_not_found(self, config_path, capsys):
@@ -450,6 +459,27 @@ class TestDiscoverCli:
         saved = load_config(config_path)
         assert saved.transport == "tcp"
         assert saved.port == 4030
+
+    def test_discover_save_station_mode_lan_port(self, config_path, capsys):
+        class StationModeProber:
+            """Answers only on tcp:11882 (station mode), like a real LAN-mode adapter."""
+
+            def probe(self, host, *, transport, port, timeout):
+                if transport == "tcp" and port == 11882 and host == "10.0.0.3":
+                    return make_found("10.0.0.3", port=11882, dialect="v3", version="3.3.10")
+                return None
+
+        rc = cli.main(
+            ["--config", config_path, "discover", "--subnet", "10.0.0.0/29", "--save"],
+            prober=StationModeProber(),
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "10.0.0.3:11882 (tcp), dialect v3, firmware version 3.3.10" in out
+        saved = load_config(config_path)
+        assert saved.host == "10.0.0.3"
+        assert saved.port == 11882
+        assert saved.transport == "tcp"
 
     def test_discover_without_save_does_not_touch_config(self, config_path, capsys):
         before = load_config(config_path)

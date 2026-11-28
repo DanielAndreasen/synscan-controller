@@ -1,8 +1,9 @@
 """LAN discovery: scan the local subnet(s) for a SynScan WiFi adapter.
 
-The SynScan WiFi adapter bridges TCP :4030 (primary) and UDP :11880
-(fallback) to the mount's handset port.  ``discover`` probes each host on
-the local subnet(s) on both ports by sending the version query ``:V#``
+The SynScan WiFi adapter bridges TCP :4030 (primary, AP mode) and UDP
+:11880 (fallback) to the mount's handset port; in station (LAN) mode it
+instead listens on TCP :11882.  ``discover`` probes each host on the
+local subnet(s) on all of these ports by sending the version query ``:V#``
 over the existing link transport/codec and checking for a valid reply
 (:func:`~.link.codec.sniff_dialect` + :func:`~.link.codec.format_version`).
 
@@ -24,13 +25,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import Protocol
 
-from .config import TCP_PORT, UDP_PORT
+from .config import TCP_PORT, TCP_PORT_LAN, UDP_PORT
 from .link import codec
 from .link.errors import LinkError
 from .link.transport import TcpTransport, Transport, UdpTransport
 
 #: (transport label, port) pairs probed on every host, in probe order.
-PROBE_PORTS: tuple[tuple[str, int], ...] = (("tcp", TCP_PORT), ("udp", UDP_PORT))
+#: tcp:4030 + udp:11880 cover AP mode; tcp:11882 covers station (LAN) mode.
+PROBE_PORTS: tuple[tuple[str, int], ...] = (
+    ("tcp", TCP_PORT),
+    ("tcp", TCP_PORT_LAN),
+    ("udp", UDP_PORT),
+)
 
 #: Default per-probe timeout while scanning (short: most hosts are absent).
 DEFAULT_SCAN_TIMEOUT = 1.0
@@ -73,7 +79,7 @@ TransportFactory = Callable[[str, str, int, float], Transport]
 def default_transport_factory(
     host: str, transport: str, port: int, timeout: float
 ) -> Transport:
-    """Real link transport for one probe: TCP :4030 or UDP :11880."""
+    """Real link transport for one probe: TCP :4030/:11882 or UDP :11880."""
     if transport == "udp":
         return UdpTransport(host, port, timeout)
     return TcpTransport(host, port, timeout)

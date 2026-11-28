@@ -24,8 +24,8 @@ Commands::
     synscan-controller unpark       # re-enable tracking at the current mode
     synscan-controller discover [--subnet CIDR]... [--timeout S] [--workers N]
                                     # scan the LAN for a SynScan endpoint (TCP 4030 /
-                                    # UDP 11880, probe ':V#'); --save writes the found
-                                    # host/port/transport to the config file
+                                    # TCP 11882 / UDP 11880, probe ':V#'); --save writes
+                                    # the found host/port/transport to the config file
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
@@ -47,8 +47,6 @@ from pathlib import Path
 
 from . import align as align_catalog
 from .config import (
-    TCP_PORT,
-    UDP_PORT,
     Config,
     ConfigError,
     load_config,
@@ -58,6 +56,7 @@ from .config import (
 from .discover import (
     DEFAULT_SCAN_TIMEOUT,
     DEFAULT_SCAN_WORKERS,
+    PROBE_PORTS,
     LinkProber,
     Prober,
     expand_subnet,
@@ -177,9 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     discover = sub.add_parser(
         "discover",
-        help="scan the LAN for a SynScan endpoint: probe each host on TCP 4030 and "
-        "UDP 11880 with ':V#'; --save writes the found host/port/transport to the "
-        "config file so later commands use it",
+        help="scan the LAN for a SynScan endpoint: probe each host on TCP 4030, "
+        "TCP 11882 (station mode) and UDP 11880 with ':V#'; --save writes the found "
+        "host/port/transport to the config file so later commands use it",
     )
     discover.add_argument(
         "--subnet",
@@ -659,7 +658,7 @@ def _cmd_discover(
         print(f"error: {e}", file=sys.stderr)
         return 2
     active_prober: Prober = prober if prober is not None else LinkProber()
-    ports_desc = ", ".join(f"{label}:{port}" for label, port in (("tcp", TCP_PORT), ("udp", UDP_PORT)))
+    ports_desc = ", ".join(f"{label}:{port}" for label, port in PROBE_PORTS)
     print(
         f"Scanning {len(hosts)} host(s) on {', '.join(selected)} "
         f"({ports_desc}, timeout {timeout:g}s, {workers} workers)..."
