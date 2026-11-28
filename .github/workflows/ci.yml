@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # uv auto-installs CPython 3.14 per requires-python (>=3.14,<3.15)
+      - run: uv sync --locked
+      - run: uv run pytest -q -n auto
+      - run: uv tool run ruff check
+      - run: uv tool run ty check
