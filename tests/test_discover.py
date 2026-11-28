@@ -123,7 +123,7 @@ class StubTransport(Transport):
     def sendall(self, data: bytes) -> None:
         self.sent.append(data)
 
-    def read_reply(self) -> bytes:
+    def read_reply(self, timeout: float | None = None) -> bytes:
         if self._read_error is not None:
             raise self._read_error
         return self._reply
