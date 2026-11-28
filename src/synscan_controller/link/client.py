@@ -17,6 +17,7 @@ using the commands of the detected dialect.
 
 from __future__ import annotations
 
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -25,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from ..config import Config, SiteConfig
 from . import codec
 from .codec import Dialect, ProtocolDialect, Reply
-from .errors import MountError, NotConnectedError
+from .errors import LinkTimeout, MountError, NotConnectedError
 from .transport import Transport, make_transport
 
 #: Tracking modes reported by the tracking-mode query (both dialects).
@@ -191,6 +192,39 @@ class MountClient(ABC):
             alignment_stars=self.get_alignment_stars(),
             slewing=self.is_slewing(),
         )
+
+    # -- goto (slew to equatorial coordinates) -------------------------------
+
+    def goto(self, ra_hours: float, dec_deg: float) -> None:
+        """Start a slew to equatorial coordinates (RA in hours, Dec in degrees).
+
+        The target is validated *before* anything is sent (RA 0..24 h,
+        Dec -90..+90 deg; raises :class:`~.codec.ProtocolError` otherwise),
+        then the goto sequence of the detected dialect is sent — v3: a
+        single precise ``:rXXXXXXXX,XXXXXXXX#`` command; v4:
+        ``:SrHH:MM:SS#`` + ``:Sd±DD*MM'SS#`` + ``:MS#``.  Follow the slew
+        with :meth:`is_slewing` or :meth:`wait_for_arrival`.
+        """
+        codec.validate_ra_dec(ra_hours, dec_deg)
+        self._d().goto_target(self.send, ra_hours=ra_hours, dec_deg=dec_deg)
+
+    def wait_for_arrival(
+        self, *, poll_interval: float = 1.0, timeout: float = 300.0
+    ) -> MountStatus:
+        """Poll the slewing query (``:L#`` in both dialects) until the mount
+        reports arrival, then return the final :class:`MountStatus`.
+
+        Raises :class:`~.errors.LinkTimeout` if the slew has not finished
+        within ``timeout`` seconds.
+        """
+        deadline = time.monotonic() + timeout
+        while self.is_slewing():
+            if time.monotonic() >= deadline:
+                raise LinkTimeout(
+                    f"mount still slewing after {timeout:g} s (goto did not complete)"
+                )
+            time.sleep(poll_interval)
+        return self.get_status()
 
     # -- site / time push (on every connect, in the detected dialect) -------
 

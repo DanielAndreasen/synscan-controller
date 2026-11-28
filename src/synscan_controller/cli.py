@@ -7,6 +7,7 @@ Commands::
     synscan-controller connect      # open link, push site/time, show version
     synscan-controller disconnect   # close the link
     synscan-controller status       # RA/Dec, tracking, alignment, slewing
+    synscan-controller goto 12.5 45.5  # slew to RA 12.5 h, Dec +45.5 deg
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
@@ -70,6 +71,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     raw = sub.add_parser("raw", help="send a raw SynScan command, e.g. raw ':GR#'")
     raw.add_argument("command", help="raw command, with or without ':'/'#' delimiters")
+    goto = sub.add_parser(
+        "goto",
+        help="slew to equatorial coordinates: RA in hours, Dec in degrees",
+    )
+    goto.add_argument("ra", help="right ascension in decimal hours (0..24, e.g. 12.5)")
+    goto.add_argument(
+        "dec", help="declination in decimal degrees (-90..+90, e.g. +45.5)"
+    )
     return parser
 
 
@@ -193,11 +202,63 @@ def _cmd_raw(config: Config, factory: MountFactory, text: str) -> int:
     return 0
 
 
+def _cmd_goto(
+    config: Config,
+    factory: MountFactory,
+    ra_text: str,
+    dec_text: str,
+    *,
+    poll_interval: float,
+    timeout: float,
+) -> int:
+    # Validate BEFORE connecting: invalid coordinates must not send anything.
+    try:
+        ra = float(ra_text)
+    except ValueError:
+        print(
+            f"error: invalid RA {ra_text!r}: not a number (RA is decimal hours, e.g. 12.5)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        dec = float(dec_text)
+    except ValueError:
+        print(
+            f"error: invalid Dec {dec_text!r}: not a number (Dec is decimal degrees, e.g. +45.5)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        codec.validate_ra_dec(ra, dec)
+    except ProtocolError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    client, owned = _ensure_client(config, factory)
+    try:
+        client.goto(ra, dec)  # dialect-specific goto sequence (v3 :r…#, v4 :Sr/:Sd/:MS#)
+        print(
+            f"Slewing to RA {codec.format_hms(ra % 24)} ({ra:.4f} h), "
+            f"Dec {codec.format_dms(dec)} ({dec:.4f} deg)"
+        )
+        status = client.wait_for_arrival(poll_interval=poll_interval, timeout=timeout)
+        print(
+            f"Arrived:   RA {codec.format_hms(status.ra_hours)} ({status.ra_hours:.4f} h), "
+            f"Dec {codec.format_dms(status.dec_deg)} ({status.dec_deg:.4f} deg)"
+        )
+        print(f"Slewing:   {'yes' if status.slewing else 'no'}")
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     mount_factory: MountFactory | None = None,
     config: Config | None = None,
+    slew_poll_interval: float = 1.0,
+    slew_timeout: float = 300.0,
 ) -> int:
     args = build_parser().parse_args(argv)
     factory: MountFactory = mount_factory or build_client
@@ -215,6 +276,15 @@ def main(
             return _cmd_status(cfg, factory)
         if args.cmd == "raw":
             return _cmd_raw(cfg, factory, args.command)
+        if args.cmd == "goto":
+            return _cmd_goto(
+                cfg,
+                factory,
+                args.ra,
+                args.dec,
+                poll_interval=slew_poll_interval,
+                timeout=slew_timeout,
+            )
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
         return 1

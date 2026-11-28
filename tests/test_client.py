@@ -357,3 +357,73 @@ class TestSynScanClientOverTcp:
             client.connect()
         client.disconnect()
         thread.join(timeout=2)
+
+
+class TestGoto:
+    """goto: correct per-dialect wire sequence, slew state, arrival polling."""
+
+    def test_goto_v4_wire_sequence(self):
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        mount.goto(12.5, 45.5)
+        # v4 ASCII: stage target RA, stage target Dec, then slew (:MS#)
+        assert mount.commands[-3:] == [b"Sr12:30:00", b"Sd+45*30'00", b"MS"]
+        assert mount.sent[-3:] == [b":Sr12:30:00#", b":Sd+45*30'00#", b":MS#"]
+        assert mount.slewing
+
+    def test_goto_v3_wire_bytes(self):
+        mount = MockMount(firmware="v3", version="03390A")
+        mount.connect()
+        mount.goto(12.0, 0.0)
+        # v3 hex: single precise GOTO command, bare '#' ack
+        assert mount.commands[-1] == b"r80000000,00000000"
+        assert mount.sent[-1] == b":r80000000,00000000#"
+        assert mount.replies[-1] == b"#"
+        assert mount.slewing
+
+    def test_goto_marks_slewing_queryable(self):
+        mount = MockMount(firmware="v4", slew_polls=3)
+        mount.connect()
+        assert not mount.is_slewing()
+        mount.goto(12.5, 45.5)
+        assert mount.is_slewing()  # :L# -> 1 while the slew runs
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_wait_for_arrival_polls_until_mount_reports_arrival(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A", slew_polls=2)
+        mount.connect()
+        mount.goto(12.5, -45.5)
+        status = mount.wait_for_arrival(poll_interval=0, timeout=10)
+        assert not status.slewing
+        assert status.ra_hours == pytest.approx(12.5, abs=0.01)
+        assert status.dec_deg == pytest.approx(-45.5, abs=0.01)
+        # the mount reports arrival only via the slewing query (:L#)
+        assert mount.commands.count(codec.V3_CMD_SLEWING if firmware == "v3" else codec.V4_CMD_SLEWING) >= 2
+
+    def test_wait_for_arrival_returns_immediately_when_idle(self):
+        mount = MockMount(firmware="v4", ra_hours=1.0, dec_deg=2.0)
+        mount.connect()
+        status = mount.wait_for_arrival(poll_interval=0, timeout=10)
+        assert not status.slewing
+        assert status.ra_hours == pytest.approx(1.0)
+
+    def test_wait_for_arrival_times_out(self):
+        from synscan_controller.link.errors import LinkTimeout
+
+        mount = MockMount(firmware="v4", script={b"L": "1"})  # never reports arrival
+        mount.connect()
+        with pytest.raises(LinkTimeout, match="slew"):
+            mount.wait_for_arrival(poll_interval=0, timeout=0)
+
+    def test_goto_rejects_invalid_coordinates_before_sending(self):
+        from synscan_controller.link.codec import ProtocolError
+
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        mount.commands.clear()
+        with pytest.raises(ProtocolError, match="RA out of range"):
+            mount.goto(24.5, 0.0)
+        with pytest.raises(ProtocolError, match="Dec out of range"):
+            mount.goto(0.0, -90.5)
+        assert mount.commands == []  # nothing was sent
+        assert not mount.slewing

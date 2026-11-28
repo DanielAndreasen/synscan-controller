@@ -32,6 +32,7 @@ year-2000 GMT-offset(negative as 256−zone) DST-flag.
 
 from __future__ import annotations
 
+import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -326,6 +327,57 @@ def format_ra_dec_hex_precise(ra_hours: float, dec_deg: float) -> str:
     return f"{ra:08X},{dec:08X}"
 
 
+# ---------------------------------------------------------------------------
+# Goto (slew to equatorial coordinates): validation + command builders
+# ---------------------------------------------------------------------------
+
+
+def validate_ra(ra_hours: float) -> None:
+    """Validate a right ascension in hours: finite, within 0..24 (24 h == 0 h)."""
+    if not math.isfinite(ra_hours):
+        raise ProtocolError(f"RA must be a finite number of hours, got {ra_hours!r}")
+    if not 0 <= ra_hours <= 24:
+        raise ProtocolError(f"RA out of range 0..24 h: {ra_hours}")
+
+
+def validate_dec(dec_deg: float) -> None:
+    """Validate a declination in degrees: finite, within -90..+90."""
+    if not math.isfinite(dec_deg):
+        raise ProtocolError(f"Dec must be a finite number of degrees, got {dec_deg!r}")
+    if not -90 <= dec_deg <= 90:
+        raise ProtocolError(f"Dec out of range -90..+90 deg: {dec_deg}")
+
+
+def validate_ra_dec(ra_hours: float, dec_deg: float) -> None:
+    """Validate an equatorial target: RA in hours (0..24), Dec in degrees (-90..+90)."""
+    validate_ra(ra_hours)
+    validate_dec(dec_deg)
+
+
+def cmd_goto_v3(ra_hours: float, dec_deg: float) -> bytes:
+    """v3 precise GOTO command body ``rXXXXXXXX,XXXXXXXX#``.
+
+    SSAP-F-160414V1-EN "GOTO precise RA/DEC" (the mount answers with a
+    bare ``#``); INDI synscandriver.cpp sends ``r%08X,%08X`` with
+    ``n1 = ra*15/360*0x100000000`` and Dec wrapped by +360 deg when
+    negative — exactly what :func:`format_ra_dec_hex_precise` produces.
+    """
+    validate_ra_dec(ra_hours, dec_deg)
+    return b"r" + format_ra_dec_hex_precise(ra_hours, dec_deg).encode("ascii")
+
+
+def cmd_set_target_ra_v4(ra_hours: float) -> bytes:
+    """v4 ASCII ``SrHH:MM:SS#`` body — stage the target RA of a goto."""
+    validate_ra(ra_hours)
+    return b"Sr" + format_hms(ra_hours % 24).encode("ascii")
+
+
+def cmd_set_target_dec_v4(dec_deg: float) -> bytes:
+    """v4 ASCII ``Sd±DD*MM'SS#`` body — stage the target Dec of a goto."""
+    validate_dec(dec_deg)
+    return b"Sd" + format_dms(dec_deg).encode("ascii")
+
+
 def parse_raw_char(payload: str) -> int:
     """Parse a v3 raw-char reply (``:t#``/``:J#``): ``chr(value)``.
 
@@ -470,6 +522,7 @@ V3_CMD_ALIGNMENT = b"J"
 V3_CMD_SLEWING = b"L"
 V3_CMD_SET_LOCATION = b"W"
 V3_CMD_SET_TIME = b"H"
+V3_CMD_GOTO_PRECISE = b"r"  # GOTO precise RA/DEC: r<ra 8 hex>,<dec 8 hex>
 
 V4_CMD_RA = b"GR"
 V4_CMD_DEC = b"GD"
@@ -477,6 +530,9 @@ V4_CMD_TRACKING_RATE = b"GT"
 V4_CMD_TRACKING_MODE = b"t"
 V4_CMD_ALIGNMENT = b"j"
 V4_CMD_SLEWING = b"L"
+V4_CMD_SET_TARGET_RA = b"Sr"  # stage goto target RA: SrHH:MM:SS
+V4_CMD_SET_TARGET_DEC = b"Sd"  # stage goto target Dec: Sd±DD*MM'SS
+V4_CMD_GOTO = b"MS"  # slew to the staged :Sr/:Sd target
 
 
 class ProtocolDialect(ABC):
@@ -507,6 +563,9 @@ class ProtocolDialect(ABC):
 
     @abstractmethod
     def read_slewing(self, send: Send) -> bool: ...
+
+    @abstractmethod
+    def goto_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None: ...
 
     @abstractmethod
     def push_site_and_time(
@@ -544,6 +603,10 @@ class V3Dialect(ProtocolDialect):
     def read_slewing(self, send: Send) -> bool:
         return send(V3_CMD_SLEWING) == "1"
 
+    def goto_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None:
+        # one precise GOTO command; the mount acks with a bare '#'
+        send(cmd_goto_v3(ra_hours, dec_deg))
+
     def push_site_and_time(
         self,
         send: Send,
@@ -579,6 +642,12 @@ class V4Dialect(ProtocolDialect):
 
     def read_slewing(self, send: Send) -> bool:
         return send(V4_CMD_SLEWING) == "1"
+
+    def goto_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None:
+        # stage the target, then slew to it: :SrHH:MM:SS# :Sd±DD*MM'SS# :MS#
+        send(cmd_set_target_ra_v4(ra_hours))
+        send(cmd_set_target_dec_v4(dec_deg))
+        send(V4_CMD_GOTO)
 
     def push_site_and_time(
         self,
