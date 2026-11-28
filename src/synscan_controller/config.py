@@ -33,8 +33,11 @@ ENV_CONFIG_PATH = "SYNSCAN_CONTROLLER_CONFIG"
 
 #: Default SSID/AP address of the SynScan WiFi adapter.
 DEFAULT_HOST = "192.168.4.1"
-#: TCP port of the WiFi adapter (primary transport).
+#: TCP port of the WiFi adapter in AP mode (primary transport).
 TCP_PORT = 4030
+#: TCP port of the WiFi adapter in station (LAN) mode — the adapter's
+#: "SynScan Communication Protocol" port; AP mode uses :4030 instead.
+TCP_PORT_LAN = 11882
 #: UDP port of the WiFi adapter (fallback transport).
 UDP_PORT = 11880
 #: Default reply timeout; the protocol notes say up to 5 s worst case.

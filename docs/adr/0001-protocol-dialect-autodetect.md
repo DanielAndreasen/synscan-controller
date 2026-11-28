@@ -7,7 +7,8 @@
 
 Sky-Watcher SynScan mounts speak one of **two** serial command dialects,
 depending on firmware generation. The SynScan WiFi adapter bridges its
-TCP :4030 (primary) / UDP :11880 (fallback) ports to the mount's handset
+TCP :4030 (primary, AP mode) / TCP :11882 (station mode) / UDP :11880
+(fallback) ports to the mount's handset
 port, so over the network the mount speaks whichever dialect its firmware
 implements — the client cannot know in advance.
 
