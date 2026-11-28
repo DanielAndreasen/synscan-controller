@@ -19,6 +19,9 @@ packages = ["src/synscan_controller"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "slow: live tests against real SynScan hardware; skipped unless SYNSCAN_LIVE_TEST=1 or --run-slow is passed (see tests/conftest.py)",
+]
 
 [dependency-groups]
 dev = [
