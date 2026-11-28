@@ -2,24 +2,29 @@
 
 Implements the same :class:`~.client.MountClient` interface as the real
 :class:`~.client.SynScanClient`, so tests (unit and CLI/capsys) exercise
-the real client logic against it.  The mock
+the real client logic against it — including the connect-time dialect
+autodetection.  The emulated mount speaks one firmware dialect, selected
+with ``firmware="v3"`` (hex dialect, bare replies + binary ``W``/``H``)
+or ``firmware="v4"`` (ASCII dialect, ``=``-prefixed replies).
+
+The mock
 
 * records every command as raw wire bytes (:attr:`sent`) and as a body
-  string (:attr:`commands`), and every reply it produced (:attr:`replies`);
-* answers the standard command set from its mutable state
-  (``ra_hours``, ``dec_deg``, ``tracking_rate_qas``, ``tracking_mode``,
-  ``alignment_stars``, ``slewing``, ``version``);
-* records the site/timezone/date/time pushed by ``connect()`` in
-  :attr:`site_state`;
-* is scriptable: ``script={"GR": "=12:34:56#"}`` overrides a reply — the
+  bytes object (:attr:`commands`), and every reply it produced
+  (:attr:`replies`);
+* answers the standard command set of its firmware dialect from its
+  mutable state (``ra_hours``, ``dec_deg``, ``tracking_rate_qas``,
+  ``tracking_mode``, ``alignment_stars``, ``slewing``, ``version``);
+* records the site/time pushed by ``connect()`` in :attr:`site_state`;
+* is scriptable: ``script={b"GR": "=12:34:56#"}`` overrides a reply — the
   value may be a full raw reply (``=...#`` / ``!...#``), a bare payload
-  (``12:34:56``), or a callable ``(command) -> str``;
+  (framed per the mock's firmware), or a callable ``(command) -> str``;
 * can simulate an unreachable mount with ``fail_open=LinkUnreachable(...)``.
 
 Example::
 
-    mount = MockMount(site=cfg.site, script={"L": "1"})
-    mount.connect()                      # pushes site + local time
+    mount = MockMount(site=cfg.site, firmware="v4", script={b"L": "1"})
+    mount.connect()                      # detects dialect, pushes site + time
     assert mount.send("GR") == "12:34:56"
 """
 
@@ -27,29 +32,35 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from typing import Any
 
 from ..config import SiteConfig
 from . import codec
 from .client import MountClient
-from .codec import Reply
+from .codec import Dialect
 from .errors import LinkError, NotConnectedError
 
-ScriptValue = str | bytes | Callable[[str], str]
+ScriptValue = str | bytes | Callable[[bytes], str]
 
 
 def _ok(payload: str) -> bytes:
     return f"{codec.OK_PREFIX}{payload}{codec.REPLY_TERMINATOR}".encode("ascii")
 
 
+def _bare(payload: str | bytes) -> bytes:
+    """v3-style success reply: bare payload + '#', no '=' prefix."""
+    raw = payload.encode("latin-1") if isinstance(payload, str) else payload
+    return raw + codec.REPLY_TERMINATOR.encode("ascii")
+
+
 def _error(code: int) -> bytes:
     return f"{codec.ERROR_PREFIX}{code:X}{codec.REPLY_TERMINATOR}".encode("ascii")
 
 
-def _normalize_reply(value: ScriptValue, command: str) -> bytes:
+def _normalize_reply(value: ScriptValue, command: bytes, dialect: Dialect) -> bytes:
+    resolved: str | bytes
     if isinstance(value, Callable):  # collections.abc.Callable, for narrowing
-        resolved: str | bytes = value(command)
-    elif isinstance(value, bytes):
-        resolved = value
+        resolved = value(command)
     else:
         resolved = value
     if isinstance(resolved, bytes):
@@ -58,6 +69,8 @@ def _normalize_reply(value: ScriptValue, command: str) -> bytes:
         text = resolved
         if text.startswith((codec.OK_PREFIX, codec.ERROR_PREFIX)):
             raw = text.encode("ascii")
+        elif dialect is Dialect.V3:
+            raw = _bare(text)
         else:
             raw = _ok(text)
     if not raw.endswith(codec.REPLY_TERMINATOR.encode("ascii")):
@@ -66,14 +79,16 @@ def _normalize_reply(value: ScriptValue, command: str) -> bytes:
 
 
 class MockMount(MountClient):
-    """Scriptable fake mount speaking the SynScan wire protocol."""
+    """Scriptable fake mount speaking one SynScan firmware dialect."""
 
     def __init__(
         self,
         *,
         site: SiteConfig | None = None,
         clock: Callable[[], datetime] | None = None,
-        script: Mapping[str, ScriptValue] | None = None,
+        protocol: str = "auto",
+        firmware: str = "v4",
+        script: Mapping[str | bytes, ScriptValue] | None = None,
         version: str = "040700",
         ra_hours: float = 0.0,
         dec_deg: float = 0.0,
@@ -83,8 +98,14 @@ class MockMount(MountClient):
         slewing: bool = False,
         fail_open: LinkError | None = None,
     ) -> None:
-        super().__init__(site=site, clock=clock)
-        self.script = dict(script or {})
+        super().__init__(site=site, clock=clock, protocol=protocol)
+        if firmware not in ("v3", "v4"):
+            raise ValueError(f"firmware must be 'v3' or 'v4', got {firmware!r}")
+        #: Dialect the emulated mount speaks (what autodetect should find).
+        self.firmware = firmware
+        self.script = {
+            codec.coerce_command_body(k): v for k, v in dict(script or {}).items()
+        }
         self.version = version
         self.ra_hours = ra_hours
         self.dec_deg = dec_deg
@@ -95,14 +116,18 @@ class MockMount(MountClient):
         self.fail_open = fail_open
         #: Raw command bytes sent by the client (``:GR#`` etc.).
         self.sent: list[bytes] = []
-        #: Command bodies sent by the client (``GR`` etc.).
-        self.commands: list[str] = []
+        #: Command bodies sent by the client (``b"GR"`` etc.).
+        self.commands: list[bytes] = []
         #: Raw reply bytes the mock produced.
         self.replies: list[bytes] = []
         self.connect_count = 0
-        #: Site/timezone/date/time values pushed via the set commands.
-        self.site_state: dict[str, str] = {}
+        #: Site/time values pushed via the dialect's set commands.
+        self.site_state: dict[str, Any] = {}
         self._connected = False
+
+    @property
+    def firmware_dialect(self) -> Dialect:
+        return Dialect(self.firmware)
 
     @property
     def is_connected(self) -> bool:
@@ -117,51 +142,93 @@ class MockMount(MountClient):
     def _close(self) -> None:
         self._connected = False
 
-    def send_raw(self, command: str) -> Reply:
+    def _transact(self, wire: bytes) -> bytes:
         if not self._connected:
             raise NotConnectedError("mock mount is not connected")
-        wire = codec.encode_command(command)
         self.sent.append(wire)
-        self.commands.append(command)
-        raw = self._reply_for(command)
+        body = wire[1:-1] if wire.startswith(b":") and wire.endswith(b"#") else wire
+        self.commands.append(body)
+        raw = self._reply_for(body)
         self.replies.append(raw)
-        return codec.parse_reply(raw)
+        return raw
 
     def link_description(self) -> str:
-        return "mock://mount"
+        return f"mock://mount/{self.firmware}"
 
     # -- scriptable reply dispatch ------------------------------------------
 
-    def _reply_for(self, command: str) -> bytes:
+    def _reply_for(self, command: bytes) -> bytes:
         if command in self.script:
-            return _normalize_reply(self.script[command], command)
-        if command == codec.cmd_get_version():
+            return _normalize_reply(self.script[command], command, self.firmware_dialect)
+        if self.firmware == "v3":
+            return self._reply_v3(command)
+        return self._reply_v4(command)
+
+    def _reply_v3(self, command: bytes) -> bytes:
+        if command == codec.CMD_VERSION:
+            return _bare(self.version)
+        if command == codec.V3_CMD_RA_DEC:
+            return _bare(codec.format_ra_dec_hex(self.ra_hours, self.dec_deg))
+        if command == codec.V3_CMD_RA_DEC_PRECISE:
+            return _bare(codec.format_ra_dec_hex_precise(self.ra_hours, self.dec_deg))
+        if command == codec.V3_CMD_TRACKING_MODE:
+            return _bare(chr(self.tracking_mode))
+        if command == codec.V3_CMD_ALIGNMENT:
+            return _bare(chr(1 if self.alignment_stars > 0 else 0))
+        if command == codec.V3_CMD_SLEWING:
+            return _bare("1" if self.slewing else "0")
+        if command.startswith(codec.V3_CMD_SET_LOCATION) and len(command) == 9:
+            self.site_state["location_bytes"] = command[1:]
+            lat_d, lat_m, lat_s, ns, lon_d, lon_m, lon_s, ew = command[1:]
+            self.site_state["latitude"] = (lat_d, lat_m, lat_s, "S" if ns else "N")
+            self.site_state["longitude"] = (lon_d, lon_m, lon_s, "W" if ew else "E")
+            return _bare("")
+        if command.startswith(codec.V3_CMD_SET_TIME) and len(command) == 9:
+            self.site_state["time_bytes"] = command[1:]
+            h, m, s, month, day, year, offset, dst = command[1:]
+            if offset > 200:
+                offset -= 256
+            self.site_state["time"] = {
+                "hour": h,
+                "minute": m,
+                "second": s,
+                "month": month,
+                "day": day,
+                "year": 2000 + year,
+                "utc_offset_hours": offset,
+                "dst": bool(dst),
+            }
+            return _bare("")
+        return _error(0)  # unknown command
+
+    def _reply_v4(self, command: bytes) -> bytes:
+        if command == codec.CMD_VERSION:
             return _ok(self.version)
-        if command == codec.cmd_get_ra():
+        if command == codec.V4_CMD_RA:
             return _ok(codec.format_hms(self.ra_hours))
-        if command == codec.cmd_get_dec():
+        if command == codec.V4_CMD_DEC:
             return _ok(codec.format_dms(self.dec_deg))
-        if command == codec.cmd_get_tracking_rate():
+        if command == codec.V4_CMD_TRACKING_RATE:
             return _ok(f"{self.tracking_rate_qas:06X}")
-        if command == codec.cmd_get_tracking_mode():
+        if command == codec.V4_CMD_TRACKING_MODE:
             return _ok(str(self.tracking_mode))
-        if command == codec.cmd_get_alignment():
+        if command == codec.V4_CMD_ALIGNMENT:
             return _ok(str(self.alignment_stars))
-        if command == codec.cmd_is_slewing():
+        if command == codec.V4_CMD_SLEWING:
             return _ok("1" if self.slewing else "0")
-        if command.startswith("W"):
-            self.site_state["longitude"] = command[1:]
+        if command.startswith(b"W"):
+            self.site_state["longitude"] = command[1:].decode("ascii")
             return _ok("")
-        if command.startswith("S") and len(command) > 1 and command[1] in "+-":
-            self.site_state["latitude"] = command[1:]
+        if command.startswith(b"S") and len(command) > 1 and command[1:2] in (b"+", b"-"):
+            self.site_state["latitude"] = command[1:].decode("ascii")
             return _ok("")
-        if command.startswith("T"):
-            self.site_state["timezone"] = command[1:]
+        if command.startswith(b"T"):
+            self.site_state["timezone"] = command[1:].decode("ascii")
             return _ok("")
-        if command.startswith("h"):
-            self.site_state["date"] = command[1:]
+        if command.startswith(b"h"):
+            self.site_state["date"] = command[1:].decode("ascii")
             return _ok("")
-        if command.startswith("s"):
-            self.site_state["time"] = command[1:]
+        if command.startswith(b"s"):
+            self.site_state["time"] = command[1:].decode("ascii")
             return _ok("")
         return _error(0)  # unknown command

@@ -1,28 +1,43 @@
-"""SynScan protocol codec: command encoding and reply parsing.
+"""SynScan protocol codec: command encoding, reply parsing, two dialects.
 
-Wire format — the SynScan serial protocol as bridged by the SynScan WiFi
-adapter (TCP :4030 primary, UDP :11880 fallback):
+Sky-Watcher mounts speak one of two serial protocol dialects, depending on
+firmware generation (the SynScan WiFi adapter bridges TCP :4030 / UDP
+:11880 to the mount's handset port, so the mount speaks whichever dialect
+its firmware implements):
 
-* Commands are ASCII, ``':'``-prefixed and ``'#'``-terminated, e.g.
-  ``:GR#``.
-* Replies are ``'#'``-terminated.  A success reply starts with ``'='``
-  followed by a payload (``=12:34:56#``); an error reply starts with
-  ``'!'`` followed by a hex error code (``!0#``).  A single read may
-  carry several replies (multi-part), which :class:`ReplyReader` splits.
+* **v3 "hex" dialect** — Sky-Watcher Application Notes SSAP-F-160414V1-EN
+  ("SynScan Serial Communication Protocol Version 3.3"; SynScan V3
+  firmware 3.38+ / V4 firmware 4.38.06+).  Replies are *bare* payloads
+  terminated by ``#`` (``042507#``, ``34AB,12CE#``, ``0#``), position is
+  hex fractions of a revolution (``:E#``/``:e#``), tracking mode and
+  alignment are single raw chars (``:t#``/``:J#``), and location/time are
+  set with *binary* 8-byte commands (``:W``/``:H``).
+* **v4 "ASCII" dialect** — the WiFi-adapter-era command set.  Replies are
+  ``=``-prefixed (``=12:34:56#``), position is ASCII (``:GR#``/``:GD#``),
+  and location/time are ASCII setters (``:W``/``:S``/``:T``/``:h``/``:s``).
 
-Angle conventions (SynScan ASCII command set): RA is ``HH:MM:SS``, Dec is
-``sDD*MM'SS`` with ``s`` in ``+-``; site longitude/latitude are sent as
-signed degrees*minutes (``W+012*34`` / ``S+55*41``).  The tracking rate
-is a 6-digit hex value in quarter-arcseconds per second.  The firmware
-version is 6 hex digits, one byte per decimal component (``042507`` is
-version 4.37.7).
+Both dialects frame commands as ``:body#`` and use ``!code#`` error
+replies.  The dialect is auto-detected at connect time from the shape of
+the ``:V#`` reply (``=``-prefixed ⇒ v4, bare hex ⇒ v3); see
+:func:`sniff_dialect`.  Note ``:e#`` means *precise RA/Dec* in v3 and is
+never reused for another purpose (version is ``:V#`` in both dialects).
+
+Angle conventions — v4 ASCII: RA ``HH:MM:SS``, Dec ``sDD*MM'SS``, site
+longitude ``W±ddd*mm`` (east positive), latitude ``S±dd*mm``.  v3 binary
+``:W``: ``W`` + latD latM latS N/S(0=N,1=S) lonD lonM lonS E/W(**0=E**,1=W)
+— latitude first, and the E/W flag byte is 0 for EAST, 1 for WEST
+(see INDI issue #1160).  v3 ``:H``: ``H`` + hour min sec month day
+year-2000 GMT-offset(negative as 256−zone) DST-flag.
 """
 
 from __future__ import annotations
 
 import re
+from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import Enum
 
 CMD_PREFIX = ":"
 REPLY_TERMINATOR = "#"
@@ -44,10 +59,49 @@ MOUNT_ERRORS = {
 _HMS_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
 _DMS_RE = re.compile(r"^([+-])(\d{2,3})\*(\d{2})'(\d{2})$")
 _HEX6_RE = re.compile(r"^[0-9A-Fa-f]{6}$")
+_ERROR_CODE_RE = re.compile(r"^[0-9A-Fa-f]{1,2}$")
+_HEX_PAIR_RE = re.compile(r"^([0-9A-Fa-f]+),([0-9A-Fa-f]+)$")
 
 
 class ProtocolError(ValueError):
     """A command or reply violates the SynScan wire format."""
+
+
+class Dialect(Enum):
+    """The two SynScan protocol dialects (firmware generations)."""
+
+    V3 = "v3"  # hex dialect, SSAP-F-160414V1-EN
+    V4 = "v4"  # ASCII dialect ('='-prefixed replies)
+
+
+# ---------------------------------------------------------------------------
+# Command / reply framing
+# ---------------------------------------------------------------------------
+
+
+def coerce_command_body(command: bytes | str) -> bytes:
+    """Validate a command body (without ``:``/``#``) and return it as bytes.
+
+    ``str`` bodies must be ASCII and free of the ``:``/``#`` delimiters;
+    ``bytes`` bodies (e.g. the v3 binary ``W``/``H`` commands) pass through
+    unchanged — the binary payload may legitimately contain any byte.
+    """
+    if isinstance(command, str):
+        if not command:
+            raise ProtocolError("empty command")
+        if not command.isascii():
+            raise ProtocolError(f"non-ASCII command: {command!r}")
+        if CMD_PREFIX in command or REPLY_TERMINATOR in command:
+            raise ProtocolError(f"command contains a delimiter: {command!r}")
+        return command.encode("ascii")
+    if not command:
+        raise ProtocolError("empty command")
+    return bytes(command)
+
+
+def encode_command(body: bytes | str) -> bytes:
+    """Encode a command body to wire bytes ``:body#``."""
+    return f"{CMD_PREFIX}".encode("ascii") + coerce_command_body(body) + REPLY_TERMINATOR.encode("ascii")
 
 
 @dataclass(frozen=True)
@@ -55,16 +109,25 @@ class Reply:
     """One parsed ``'#'``-terminated reply."""
 
     ok: bool
-    #: Payload between the ``=``/``!`` prefix and the ``#`` terminator.
+    #: Payload between the ``=``/``!`` prefix (v4) or the start (v3 bare
+    #: replies) and the ``#`` terminator.  v3 binary replies decode
+    #: losslessly via latin-1.
     payload: str
     #: The raw reply bytes, including prefix and terminator.
     raw: bytes
 
     @property
     def error_code(self) -> int | None:
-        if not self.ok:
-            return int(self.payload, 16)
-        return None
+        """Hex error code of a ``!code#`` reply; None for ok replies.
+
+        Raises :class:`ProtocolError` (not ``ValueError``) if the payload
+        is not a hex code, e.g. ``!ZZ#``.
+        """
+        if self.ok:
+            return None
+        if not _ERROR_CODE_RE.fullmatch(self.payload):
+            raise ProtocolError(f"bad error code in reply: {self.raw!r}")
+        return int(self.payload, 16)
 
 
 def describe_error(code: int | None) -> str:
@@ -73,32 +136,51 @@ def describe_error(code: int | None) -> str:
     return MOUNT_ERRORS.get(code, "unknown error")
 
 
-def encode_command(body: str) -> bytes:
-    """Encode a command body (without delimiters) to wire bytes ``:body#``."""
-    if not body:
-        raise ProtocolError("empty command")
-    if not body.isascii():
-        raise ProtocolError(f"non-ASCII command: {body!r}")
-    if CMD_PREFIX in body or REPLY_TERMINATOR in body:
-        raise ProtocolError(f"command contains a delimiter: {body!r}")
-    return f"{CMD_PREFIX}{body}{REPLY_TERMINATOR}".encode("ascii")
+def parse_reply(raw: bytes, dialect: Dialect) -> Reply:
+    """Parse exactly one ``'#'``-terminated reply in the given dialect.
+
+    * both dialects: ``!code#`` is an error reply;
+    * v4: success replies must be ``=payload#`` (a bare payload is a
+      protocol error);
+    * v3: success replies are bare ``payload#`` (no ``=`` prefix; may be
+      binary, decoded latin-1).
+    """
+    if not raw.endswith(REPLY_TERMINATOR.encode("ascii")):
+        raise ProtocolError(f"reply not terminated with '#': {raw!r}")
+    body = raw[:-1]
+    if body.startswith(ERROR_PREFIX.encode("ascii")):
+        return Reply(ok=False, payload=body[1:].decode("ascii", errors="replace"), raw=raw)
+    if dialect is Dialect.V4:
+        if not body.startswith(OK_PREFIX.encode("ascii")):
+            raise ProtocolError(f"v4 reply must start with '=' or '!': {raw!r}")
+        try:
+            payload = body[1:].decode("ascii")
+        except UnicodeDecodeError as e:
+            raise ProtocolError(f"non-ASCII payload in v4 reply: {raw!r}") from e
+        return Reply(ok=True, payload=payload, raw=raw)
+    # v3: bare payload
+    return Reply(ok=True, payload=body.decode("latin-1"), raw=raw)
 
 
-def parse_reply(raw: bytes) -> Reply:
-    """Parse exactly one reply; it must be ``'#'``-terminated."""
+def sniff_dialect(raw: bytes) -> Dialect:
+    """Detect the dialect from a raw ``:V#`` reply.
+
+    ``=``-prefixed reply ⇒ v4 (ASCII) dialect; bare hex payload ⇒ v3
+    (hex) dialect.  Raises :class:`ProtocolError` on malformed replies.
+    """
     if not raw.endswith(REPLY_TERMINATOR.encode("ascii")):
         raise ProtocolError(f"reply not terminated with '#': {raw!r}")
     body = raw[:-1]
     if body.startswith(OK_PREFIX.encode("ascii")):
-        return Reply(ok=True, payload=body[1:].decode("ascii"), raw=raw)
+        return Dialect.V4
     if body.startswith(ERROR_PREFIX.encode("ascii")):
-        return Reply(ok=False, payload=body[1:].decode("ascii"), raw=raw)
-    raise ProtocolError(f"reply has no '='/'!' prefix: {raw!r}")
+        raise ProtocolError(f"mount answered :V# with an error reply: {raw!r}")
+    return Dialect.V3
 
 
-def parse_replies(raw: bytes) -> list[Reply]:
+def parse_replies(raw: bytes, dialect: Dialect) -> list[Reply]:
     """Parse all complete replies contained in ``raw``."""
-    reader = ReplyReader()
+    reader = ReplyReader(dialect)
     replies = reader.feed(raw)
     if reader.pending:
         raise ProtocolError(f"trailing bytes without '#': {reader.pending!r}")
@@ -109,10 +191,11 @@ class ReplyReader:
     """Incremental reply parser: feed bytes, get back complete replies.
 
     Handles multi-part replies (several ``#``-terminated replies in one
-    read) and replies split across reads.
+    read) and replies split across reads.  Parsing follows ``dialect``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, dialect: Dialect = Dialect.V4) -> None:
+        self.dialect = dialect
         self._buf = b""
 
     @property
@@ -123,17 +206,18 @@ class ReplyReader:
     def feed(self, data: bytes) -> list[Reply]:
         self._buf += data
         replies: list[Reply] = []
+        terminator = REPLY_TERMINATOR.encode("ascii")
         while True:
-            idx = self._buf.find(REPLY_TERMINATOR.encode("ascii"))
+            idx = self._buf.find(terminator)
             if idx < 0:
                 break
             raw, self._buf = self._buf[: idx + 1], self._buf[idx + 1 :]
-            replies.append(parse_reply(raw))
+            replies.append(parse_reply(raw, self.dialect))
         return replies
 
 
 # ---------------------------------------------------------------------------
-# Angle / time field parsers and formatters
+# Angle / time / version field parsers and formatters (ASCII formats, v4)
 # ---------------------------------------------------------------------------
 
 
@@ -195,36 +279,136 @@ def format_version(payload: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Command builders (command body without the ':'/'#' delimiters)
+# v3 (hex dialect) field parsers/formatters
 # ---------------------------------------------------------------------------
 
 
-def cmd_get_version() -> str:
-    return "e"
+def parse_ra_dec_hex(payload: str) -> tuple[float, float]:
+    """Parse a v3 ``:E#`` payload ``34AB,12CE`` → (ra_hours, dec_deg).
+
+    Both are 16-bit hex fractions of a revolution (1/65536 rev ≈ 19.8″
+    per unit); Dec > 180° wraps to negative.
+    """
+    m = _HEX_PAIR_RE.match(payload)
+    if not m:
+        raise ProtocolError(f"bad v3 RA/Dec reply: {payload!r}")
+    ra_hours = int(m.group(1), 16) / 65536 * 24
+    dec_deg = int(m.group(2), 16) / 65536 * 360
+    if dec_deg > 180:
+        dec_deg -= 360
+    return ra_hours, dec_deg
 
 
-def cmd_get_ra() -> str:
-    return "GR"
+def parse_ra_dec_hex_precise(payload: str) -> tuple[float, float]:
+    """Parse a v3 ``:e#`` payload ``34AB0500,12CE0500`` (32-bit hex; the
+    upper 24 bits carry the angle, ~0.08″ per unit)."""
+    m = _HEX_PAIR_RE.match(payload)
+    if not m or len(m.group(1)) != 8 or len(m.group(2)) != 8:
+        raise ProtocolError(f"bad v3 precise RA/Dec reply: {payload!r}")
+    ra_hours = int(m.group(1), 16) / 2**32 * 24
+    dec_deg = int(m.group(2), 16) / 2**32 * 360
+    if dec_deg > 180:
+        dec_deg -= 360
+    return ra_hours, dec_deg
 
 
-def cmd_get_dec() -> str:
-    return "GD"
+def format_ra_dec_hex(ra_hours: float, dec_deg: float) -> str:
+    """Format (ra_hours, dec_deg) as a v3 ``:E#`` payload ``34AB,12CE``."""
+    ra = round(ra_hours / 24 * 65536) % 65536
+    dec = round(dec_deg / 360 * 65536) % 65536
+    return f"{ra:04X},{dec:04X}"
 
 
-def cmd_get_tracking_rate() -> str:
-    return "GT"
+def format_ra_dec_hex_precise(ra_hours: float, dec_deg: float) -> str:
+    """Format (ra_hours, dec_deg) as a v3 ``:e#`` payload (32-bit hex)."""
+    ra = round(ra_hours / 24 * 2**32) % 2**32
+    dec = round(dec_deg / 360 * 2**32) % 2**32
+    return f"{ra:08X},{dec:08X}"
 
 
-def cmd_get_tracking_mode() -> str:
-    return "t"
+def parse_raw_char(payload: str) -> int:
+    """Parse a v3 raw-char reply (``:t#``/``:J#``): ``chr(value)``.
+
+    Some firmwares send an ASCII digit instead; both are accepted.
+    """
+    if len(payload) == 1:
+        if payload.isdigit():
+            return int(payload)
+        return ord(payload)
+    raise ProtocolError(f"bad raw-char reply: {payload!r}")
 
 
-def cmd_get_alignment() -> str:
-    return "j"
+def _dms_bytes(value_deg: float) -> tuple[int, int, int]:
+    total = round(abs(value_deg) * 3600)
+    d, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    return d, m, s
 
 
-def cmd_is_slewing() -> str:
-    return "L"
+def cmd_set_location_v3(latitude: float, longitude: float) -> bytes:
+    """v3 binary ``:W`` command body (``W`` + 8 bytes), per SSAP-F-160414V1-EN.
+
+    Layout ABCDEFGH = latDeg, latMin, latSec, D (0=N, 1=S), lonDeg, lonMin,
+    lonSec, H (**0=E, 1=W**) — latitude first, E/W flag last.  Official
+    example: 118°20'17″W, 33°50'41″N →
+    ``W chr(33) chr(50) chr(41) chr(0) chr(118) chr(20) chr(17) chr(1)``.
+    """
+    if not -90 <= latitude <= 90:
+        raise ProtocolError(f"latitude out of range: {latitude}")
+    if not -180 <= longitude <= 180:
+        raise ProtocolError(f"longitude out of range: {longitude}")
+    lat_d, lat_m, lat_s = _dms_bytes(latitude)
+    lon_d, lon_m, lon_s = _dms_bytes(longitude)
+    return bytes(
+        [
+            ord("W"),
+            lat_d,
+            lat_m,
+            lat_s,
+            1 if latitude < 0 else 0,  # D: 0=N, 1=S
+            lon_d,
+            lon_m,
+            lon_s,
+            1 if longitude < 0 else 0,  # H: 0=E, 1=W
+        ]
+    )
+
+
+def cmd_set_time_v3(local: datetime, utc_offset: timedelta, dst: bool = False) -> bytes:
+    """v3 binary ``:H`` command body (``H`` + 8 bytes), per SSAP-F-160414V1-EN.
+
+    Layout QRSTUVWX = hour, min, sec, month, day, year-2000, GMT offset in
+    whole hours (negative as 256−zone), DST flag (1=daylight savings).
+    Official example: 15:26:00 on 2005-04-06 at UTC−5 with DST →
+    ``H chr(15) chr(26) chr(0) chr(4) chr(6) chr(5) chr(251) chr(1)``.
+
+    We push the *actual* UTC offset (DST already folded in, like INDI's
+    synscandriver) and DST=0.  The offset byte is whole hours; fractional
+    zones are truncated toward zero.
+    """
+    offset_hours = int(utc_offset.total_seconds() / 3600)
+    if not -12 <= offset_hours <= 14:
+        raise ProtocolError(f"UTC offset out of range: {utc_offset}")
+    if offset_hours < 0:
+        offset_hours += 256
+    return bytes(
+        [
+            ord("H"),
+            local.hour,
+            local.minute,
+            local.second,
+            local.month,
+            local.day,
+            local.year % 100,
+            offset_hours,
+            1 if dst else 0,
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# v4 (ASCII dialect) site/time command builders
+# ---------------------------------------------------------------------------
 
 
 def _deg_min(value: float) -> tuple[str, int, int]:
@@ -234,37 +418,193 @@ def _deg_min(value: float) -> tuple[str, int, int]:
     return sign, degrees, minutes
 
 
-def cmd_set_longitude(longitude: float) -> str:
-    """``W+ddd*mm#`` — east positive, west negative, degrees*minutes."""
+def cmd_set_longitude_v4(longitude: float) -> bytes:
+    """v4 ASCII ``W±ddd*mm#`` body — east positive, west negative."""
     if not -180 <= longitude <= 180:
         raise ProtocolError(f"longitude out of range: {longitude}")
     sign, degrees, minutes = _deg_min(longitude)
-    return f"W{sign}{degrees:03d}*{minutes:02d}"
+    return f"W{sign}{degrees:03d}*{minutes:02d}".encode("ascii")
 
 
-def cmd_set_latitude(latitude: float) -> str:
-    """``S+dd*mm#`` — north positive, south negative, degrees*minutes."""
+def cmd_set_latitude_v4(latitude: float) -> bytes:
+    """v4 ASCII ``S±dd*mm#`` body — north positive, south negative."""
     if not -90 <= latitude <= 90:
         raise ProtocolError(f"latitude out of range: {latitude}")
     sign, degrees, minutes = _deg_min(latitude)
-    return f"S{sign}{degrees:02d}*{minutes:02d}"
+    return f"S{sign}{degrees:02d}*{minutes:02d}".encode("ascii")
 
 
-def cmd_set_timezone(offset: timedelta) -> str:
-    """``T+hh#`` or ``T+hh*mm#`` for fractional-hour zones (UTC offset)."""
+def cmd_set_timezone_v4(offset: timedelta) -> bytes:
+    """v4 ASCII ``T±hh#`` / ``T±hh*mm#`` body (UTC offset)."""
     total_minutes = int(offset.total_seconds()) // 60
     sign = "+" if total_minutes >= 0 else "-"
     hours, minutes = divmod(abs(total_minutes), 60)
     if minutes:
-        return f"T{sign}{hours:02d}*{minutes:02d}"
-    return f"T{sign}{hours:02d}"
+        return f"T{sign}{hours:02d}*{minutes:02d}".encode("ascii")
+    return f"T{sign}{hours:02d}".encode("ascii")
 
 
-def cmd_set_time(local: datetime) -> str:
-    """``sHH*MM*SS#`` — local time of day."""
-    return f"s{local.hour:02d}*{local.minute:02d}*{local.second:02d}"
+def cmd_set_date_v4(local: datetime) -> bytes:
+    """v4 ASCII ``hMM/DD/YY#`` body — local date."""
+    return f"h{local.month:02d}/{local.day:02d}/{local.year % 100:02d}".encode("ascii")
 
 
-def cmd_set_date(local: datetime) -> str:
-    """``hMM/DD/YY#`` — local date."""
-    return f"h{local.month:02d}/{local.day:02d}/{local.year % 100:02d}"
+def cmd_set_time_v4(local: datetime) -> bytes:
+    """v4 ASCII ``sHH*MM*SS#`` body — local time of day."""
+    return f"s{local.hour:02d}*{local.minute:02d}*{local.second:02d}".encode("ascii")
+
+
+# ---------------------------------------------------------------------------
+# Dialect objects: command set + reply interpretation per dialect
+# ---------------------------------------------------------------------------
+
+#: send a command body (bytes, no delimiters), get back the ok payload str.
+Send = Callable[[bytes], str]
+
+CMD_VERSION = b"V"  # version query, both dialects
+
+V3_CMD_RA_DEC = b"E"
+V3_CMD_RA_DEC_PRECISE = b"e"  # v3 only: precise RA/Dec — never reused
+V3_CMD_TRACKING_MODE = b"t"
+V3_CMD_ALIGNMENT = b"J"
+V3_CMD_SLEWING = b"L"
+V3_CMD_SET_LOCATION = b"W"
+V3_CMD_SET_TIME = b"H"
+
+V4_CMD_RA = b"GR"
+V4_CMD_DEC = b"GD"
+V4_CMD_TRACKING_RATE = b"GT"
+V4_CMD_TRACKING_MODE = b"t"
+V4_CMD_ALIGNMENT = b"j"
+V4_CMD_SLEWING = b"L"
+
+
+class ProtocolDialect(ABC):
+    """Command set and reply interpretation for one SynScan dialect."""
+
+    name: Dialect
+
+    def parse_reply(self, raw: bytes) -> Reply:
+        return parse_reply(raw, self.name)
+
+    def cmd_get_version(self) -> bytes:
+        return CMD_VERSION
+
+    @abstractmethod
+    def read_version(self, send: Send) -> str: ...
+
+    @abstractmethod
+    def read_ra_dec(self, send: Send) -> tuple[float, float]: ...
+
+    @abstractmethod
+    def read_tracking_mode(self, send: Send) -> int: ...
+
+    @abstractmethod
+    def read_tracking_rate(self, send: Send) -> int | None: ...
+
+    @abstractmethod
+    def read_alignment_stars(self, send: Send) -> int: ...
+
+    @abstractmethod
+    def read_slewing(self, send: Send) -> bool: ...
+
+    @abstractmethod
+    def push_site_and_time(
+        self,
+        send: Send,
+        *,
+        longitude: float,
+        latitude: float,
+        local: datetime,
+        utc_offset: timedelta,
+    ) -> None: ...
+
+
+class V3Dialect(ProtocolDialect):
+    """v3 hex dialect (SSAP-F-160414V1-EN): bare replies, hex angles,
+    raw-char status, binary :W/:H site+time commands."""
+
+    name = Dialect.V3
+
+    def read_version(self, send: Send) -> str:
+        return format_version(send(CMD_VERSION))
+
+    def read_ra_dec(self, send: Send) -> tuple[float, float]:
+        return parse_ra_dec_hex(send(V3_CMD_RA_DEC))
+
+    def read_tracking_mode(self, send: Send) -> int:
+        return parse_raw_char(send(V3_CMD_TRACKING_MODE))
+
+    def read_tracking_rate(self, send: Send) -> int | None:
+        return None  # the v3 protocol has no tracking-rate query
+
+    def read_alignment_stars(self, send: Send) -> int:
+        return parse_raw_char(send(V3_CMD_ALIGNMENT))  # 0/1 in v3
+
+    def read_slewing(self, send: Send) -> bool:
+        return send(V3_CMD_SLEWING) == "1"
+
+    def push_site_and_time(
+        self,
+        send: Send,
+        *,
+        longitude: float,
+        latitude: float,
+        local: datetime,
+        utc_offset: timedelta,
+    ) -> None:
+        send(cmd_set_location_v3(latitude, longitude))
+        send(cmd_set_time_v3(local, utc_offset))
+
+
+class V4Dialect(ProtocolDialect):
+    """v4 ASCII dialect: '='-prefixed replies, ASCII angles and setters."""
+
+    name = Dialect.V4
+
+    def read_version(self, send: Send) -> str:
+        return format_version(send(CMD_VERSION))
+
+    def read_ra_dec(self, send: Send) -> tuple[float, float]:
+        return parse_hms(send(V4_CMD_RA)), parse_dms(send(V4_CMD_DEC))
+
+    def read_tracking_mode(self, send: Send) -> int:
+        return int(send(V4_CMD_TRACKING_MODE))
+
+    def read_tracking_rate(self, send: Send) -> int | None:
+        return parse_tracking_rate(send(V4_CMD_TRACKING_RATE))
+
+    def read_alignment_stars(self, send: Send) -> int:
+        return int(send(V4_CMD_ALIGNMENT))
+
+    def read_slewing(self, send: Send) -> bool:
+        return send(V4_CMD_SLEWING) == "1"
+
+    def push_site_and_time(
+        self,
+        send: Send,
+        *,
+        longitude: float,
+        latitude: float,
+        local: datetime,
+        utc_offset: timedelta,
+    ) -> None:
+        send(cmd_set_longitude_v4(longitude))
+        send(cmd_set_latitude_v4(latitude))
+        send(cmd_set_timezone_v4(utc_offset))
+        send(cmd_set_date_v4(local))
+        send(cmd_set_time_v4(local))
+
+
+DIALECTS: dict[Dialect, ProtocolDialect] = {Dialect.V3: V3Dialect(), Dialect.V4: V4Dialect()}
+
+#: Client-side protocol setting: "auto" detects, "v3"/"v4" force a dialect.
+PROTOCOL_SETTINGS = ("auto", "v3", "v4")
+
+
+def get_dialect(name: str) -> ProtocolDialect:
+    """Return the dialect for a forced protocol name (``"v3"``/``"v4"``)."""
+    try:
+        return DIALECTS[Dialect(name)]
+    except (KeyError, ValueError) as e:
+        raise ProtocolError(f"unknown protocol dialect: {name!r}") from e

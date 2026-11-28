@@ -8,6 +8,7 @@ Lives at ``~/.config/synscan-controller/config.toml`` (honours
     port = 4030              # TCP (primary)
     udp_port = 11880         # UDP (fallback)
     transport = "auto"       # "tcp" | "udp" | "auto" (tcp first, udp fallback)
+    protocol = "auto"        # "auto" | "v3" | "v4" SynScan dialect (auto = detect via :V#)
     timeout = 5.0            # seconds to wait for a '#'-terminated reply
 
     [site]
@@ -40,6 +41,9 @@ UDP_PORT = 11880
 DEFAULT_TIMEOUT = 5.0
 
 TRANSPORTS = ("tcp", "udp", "auto")
+
+#: Protocol dialect settings: "auto" detects at connect, "v3"/"v4" force one.
+PROTOCOLS = ("auto", "v3", "v4")
 
 
 class ConfigError(Exception):
@@ -83,6 +87,7 @@ class Config:
     port: int = TCP_PORT
     udp_port: int = UDP_PORT
     transport: str = "auto"
+    protocol: str = "auto"
     timeout: float = DEFAULT_TIMEOUT
     site: SiteConfig = field(
         default_factory=lambda: SiteConfig(55.6761, 12.5683, "Europe/Copenhagen")
@@ -139,6 +144,7 @@ def render_toml(config: Config) -> str:
         f"port = {config.port}\n"
         f"udp_port = {config.udp_port}\n"
         f"transport = {q(config.transport)}\n"
+        f"protocol = {q(config.protocol)}\n"
         f"timeout = {config.timeout}\n"
         "\n[site]\n"
         f"latitude = {config.site.latitude}\n"
@@ -162,6 +168,9 @@ def _from_toml(data: dict[str, Any], path: Path) -> Config:
             raise ConfigError(
                 f"transport must be one of {TRANSPORTS}, got {transport!r}"
             )
+        protocol = str(data.get("protocol", "auto"))
+        if protocol not in PROTOCOLS:
+            raise ConfigError(f"protocol must be one of {PROTOCOLS}, got {protocol!r}")
         timeout = float(data.get("timeout", DEFAULT_TIMEOUT))
         if timeout <= 0:
             raise ConfigError(f"timeout must be > 0, got {timeout}")
@@ -178,6 +187,7 @@ def _from_toml(data: dict[str, Any], path: Path) -> Config:
             port=port,
             udp_port=udp_port,
             transport=transport,
+            protocol=protocol,
             timeout=timeout,
             site=site,
         )

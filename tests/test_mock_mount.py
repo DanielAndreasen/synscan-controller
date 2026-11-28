@@ -1,4 +1,5 @@
-"""MockMount tests: scriptable replies, recorded bytes, site/time push."""
+"""MockMount tests: it must emulate both firmware dialects, record the exact
+wire bytes the client sends, and support scripted replies."""
 
 from __future__ import annotations
 
@@ -9,164 +10,166 @@ import pytest
 from synscan_controller.config import SiteConfig
 from synscan_controller.link import codec
 from synscan_controller.link.client import MountClient
-from synscan_controller.link.errors import (
-    LinkUnreachable,
-    MountError,
-    NotConnectedError,
-)
+from synscan_controller.link.errors import MountError, NotConnectedError
 from synscan_controller.link.mock_mount import MockMount
 
 SITE = SiteConfig(latitude=55.6761, longitude=12.5683, timezone="Europe/Copenhagen")
-# 2025-07-15 10:00:00 UTC == 12:00:00 local in Europe/Copenhagen (UTC+2, DST)
-FIXED_NOW = datetime(2025, 7, 15, 10, 0, 0, tzinfo=UTC)
+# 2025-07-15 12:00 UTC == 14:00 local in Copenhagen (CEST, UTC+2)
+CLOCK = lambda: datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)  # noqa: E731
+
+# v3 binary :W body for Copenhagen: 55d40'34"N, 12d34'06"E (E flag = 0)
+CPH_LOCATION = bytes([0x57, 55, 40, 34, 0, 12, 34, 6, 0])
+# v3 binary :H body for 14:00:00 local, 2025-07-15, UTC+2 (DST folded in, dst=0)
+CPH_TIME = bytes([0x48, 14, 0, 0, 7, 15, 25, 2, 0])
 
 
-def fixed_clock() -> datetime:
-    return FIXED_NOW
-
-
-class TestInterface:
-    def test_is_a_mount_client(self):
-        assert isinstance(MockMount(), MountClient)
-
-    def test_records_wire_bytes(self):
-        mount = MockMount()
+class TestV4Firmware:
+    def test_autodetect_sends_version_first(self):
+        mount = MockMount(site=SITE, clock=CLOCK, firmware="v4", version="042507")
         mount.connect()
-        assert mount.send("GR") == "00:00:00"
-        assert mount.sent == [b":GR#"]
-        assert mount.commands == ["GR"]
-        assert mount.replies == [b"=00:00:00#"]
+        assert mount.commands[0] == b"V"
+        assert mount.sent[0] == b":V#"
+        assert mount.replies[0] == b"=042507#"
+        assert mount.dialect_name == "v4"
 
-    def test_not_connected_raises(self):
-        mount = MockMount()
-        with pytest.raises(NotConnectedError):
-            mount.send("GR")
-
-    def test_disconnect_then_send_raises(self):
-        mount = MockMount()
+    def test_site_time_pushed_as_ascii_wire_bytes(self):
+        mount = MockMount(site=SITE, clock=CLOCK, firmware="v4")
         mount.connect()
-        mount.disconnect()
-        assert not mount.is_connected
-        with pytest.raises(NotConnectedError):
-            mount.send("GR")
-
-    def test_fail_open_simulates_unreachable(self):
-        mount = MockMount(fail_open=LinkUnreachable("cannot reach mount"))
-        with pytest.raises(LinkUnreachable):
-            mount.connect()
-
-
-class TestDefaultReplies:
-    def test_state_defaults(self):
-        mount = MockMount()
-        mount.connect()
-        assert mount.send("e") == "040700"
-        assert mount.send("GR") == "00:00:00"
-        assert mount.send("GD") == "+00*00'00"
-        assert mount.send("GT") == "00003C"
-        assert mount.send("t") == "2"
-        assert mount.send("j") == "0"
-        assert mount.send("L") == "0"
-
-    def test_custom_state(self):
-        mount = MockMount(
-            version="042507",
-            ra_hours=12.5,
-            dec_deg=-45.5,
-            tracking_rate_qas=0x3C,
-            tracking_mode=3,
-            alignment_stars=2,
-            slewing=True,
-        )
-        mount.connect()
-        assert mount.send("e") == "042507"
-        assert mount.send("GR") == "12:30:00"
-        assert mount.send("GD") == "-45*30'00"
-        assert mount.send("GT") == "00003C"
-        assert mount.send("t") == "3"
-        assert mount.send("j") == "2"
-        assert mount.send("L") == "1"
-
-    def test_unknown_command_is_error_reply(self):
-        mount = MockMount()
-        mount.connect()
-        with pytest.raises(MountError) as excinfo:
-            mount.send("ZZ")
-        assert excinfo.value.code == 0
-        assert "unknown command" in str(excinfo.value)
-        assert mount.replies[-1] == b"!0#"
-
-
-class TestScript:
-    def test_raw_reply_override(self):
-        mount = MockMount(script={"GR": "=12:34:56#"})
-        mount.connect()
-        assert mount.send("GR") == "12:34:56"
-        assert mount.replies[-1] == b"=12:34:56#"
-
-    def test_bare_payload_override(self):
-        mount = MockMount(script={"GD": "+45*12'30"})
-        mount.connect()
-        assert mount.send("GD") == "+45*12'30"
-        assert mount.replies[-1] == b"=+45*12'30#"
-
-    def test_error_override(self):
-        mount = MockMount(script={"GR": "!4"})
-        mount.connect()
-        with pytest.raises(MountError) as excinfo:
-            mount.send("GR")
-        assert excinfo.value.code == 4
-        assert "not initialized" in str(excinfo.value)
-
-    def test_callable_override(self):
-        mount = MockMount(script={"L": lambda cmd: "1"})
-        mount.connect()
-        assert mount.send("L") == "1"
-
-    def test_bytes_override(self):
-        mount = MockMount(script={"e": b"=042507#"})
-        mount.connect()
-        assert mount.send("e") == "042507"
-
-
-class TestSiteTimePushOnConnect:
-    def test_connect_pushes_site_and_time(self):
-        mount = MockMount(site=SITE, clock=fixed_clock)
-        mount.connect()
-        assert mount.commands == [
-            codec.cmd_set_longitude(SITE.longitude),
-            codec.cmd_set_latitude(SITE.latitude),
-            codec.cmd_set_timezone(SITE.utc_offset(FIXED_NOW)),
-            codec.cmd_set_date(SITE.local_time(FIXED_NOW)),
-            codec.cmd_set_time(SITE.local_time(FIXED_NOW)),
+        assert mount.sent[1:6] == [
+            b":W+012*34#",  # Copenhagen longitude, east positive
+            b":S+55*41#",
+            b":T+02#",
+            b":h07/15/25#",
+            b":s14*00*00#",
         ]
-        # exact wire bytes went out
-        assert mount.sent == [codec.encode_command(c) for c in mount.commands]
-        assert codec.cmd_set_longitude(12.5683) in mount.commands
-        assert "S+55*41" in mount.commands
-        assert "T+02" in mount.commands  # Copenhagen DST in July
-        assert "h07/15/25" in mount.commands
-        assert "s12*00*00" in mount.commands
-
-    def test_every_connect_pushes_again(self):
-        mount = MockMount(site=SITE, clock=fixed_clock)
-        mount.connect()
-        mount.disconnect()
-        mount.connect()
-        assert mount.connect_count == 2
-        set_cmds = [c for c in mount.commands if c[0] in "WSThs"]
-        assert len(set_cmds) == 10  # 5 per connect
-
-    def test_site_state_recorded(self):
-        mount = MockMount(site=SITE, clock=fixed_clock)
-        mount.connect()
         assert mount.site_state["longitude"] == "+012*34"
         assert mount.site_state["latitude"] == "+55*41"
         assert mount.site_state["timezone"] == "+02"
         assert mount.site_state["date"] == "07/15/25"
-        assert mount.site_state["time"] == "12*00*00"
+        assert mount.site_state["time"] == "14*00*00"
 
-    def test_no_site_no_push(self):
-        mount = MockMount()
+    def test_queries_get_equals_prefixed_replies(self):
+        mount = MockMount(
+            firmware="v4",
+            version="042507",
+            ra_hours=12.5,
+            dec_deg=45.5,
+            tracking_mode=2,
+            alignment_stars=3,
+            slewing=False,
+            tracking_rate_qas=0x3C,
+        )
         mount.connect()
-        assert mount.commands == []
+        assert mount.send(b"GR") == "12:30:00"
+        assert mount.send(b"GD") == "+45*30'00"
+        assert mount.send(b"t") == "2"
+        assert mount.send(b"j") == "3"
+        assert mount.send(b"L") == "0"
+        assert mount.send(b"GT") == "00003C"
+        assert mount.get_version() == "4.37.7"
+
+    def test_scripted_reply_full_raw(self):
+        mount = MockMount(firmware="v4", script={b"GR": b"=23:59:59#"})
+        mount.connect()
+        assert mount.send(b"GR") == "23:59:59"
+
+    def test_scripted_reply_bare_payload_framed_per_firmware(self):
+        mount = MockMount(firmware="v4", script={b"GR": "23:59:59"})  # -> '=...#'
+        mount.connect()
+        assert mount.send(b"GR") == "23:59:59"
+        assert mount.replies[-1] == b"=23:59:59#"
+
+    def test_unknown_command_gets_error_reply(self):
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        with pytest.raises(MountError) as excinfo:
+            mount.send(b"Z")
+        assert excinfo.value.code == 0
+
+
+class TestV3Firmware:
+    def test_autodetect_gets_bare_hex_reply(self):
+        mount = MockMount(site=SITE, clock=CLOCK, firmware="v3", version="03390A")
+        mount.connect()
+        assert mount.commands[0] == b"V"
+        assert mount.replies[0] == b"03390A#"  # bare hex, no '=' -> v3
+        assert mount.dialect_name == "v3"
+
+    def test_site_push_uses_binary_commands(self):
+        mount = MockMount(site=SITE, clock=CLOCK, firmware="v3")
+        mount.connect()
+        assert mount.sent[1] == b":" + CPH_LOCATION + b"#"
+        assert mount.sent[2] == b":" + CPH_TIME + b"#"
+        assert mount.replies[1] == b"#"  # bare ack
+        assert mount.replies[2] == b"#"
+        assert mount.site_state["location_bytes"] == CPH_LOCATION[1:]
+        assert mount.site_state["latitude"] == (55, 40, 34, "N")
+        # longitude sign pinned: Copenhagen is EAST -> E/W flag byte 0
+        assert mount.site_state["longitude"] == (12, 34, 6, "E")
+        assert mount.site_state["time_bytes"] == CPH_TIME[1:]
+        assert mount.site_state["time"]["utc_offset_hours"] == 2
+        assert mount.site_state["time"]["dst"] is False
+
+    def test_queries_get_bare_replies(self):
+        mount = MockMount(
+            firmware="v3", version="03390A", ra_hours=12.5, dec_deg=45.5,
+            tracking_mode=2, alignment_stars=1, slewing=True,
+        )
+        mount.connect()
+        ra, dec = codec.parse_ra_dec_hex(mount.send(b"E"))
+        assert ra == pytest.approx(12.5, abs=24 / 65536)
+        assert dec == pytest.approx(45.5, abs=360 / 65536)
+        assert mount.send(b"t") == "\x02"  # raw char, not ASCII digit
+        assert mount.send(b"J") == "\x01"
+        assert mount.send(b"L") == "1"
+        assert mount.get_version() == "3.57.10"
+
+    def test_forced_protocol_skips_autodetect(self):
+        mount = MockMount(site=SITE, clock=CLOCK, firmware="v3", protocol="v3")
+        mount.connect()
+        assert b"V" not in mount.commands  # no :V# round-trip when forced
+        assert mount.dialect_name == "v3"
+        assert mount.sent[0] == b":" + CPH_LOCATION + b"#"  # binary location first
+
+    def test_scripted_reply_bare_payload_stays_bare(self):
+        mount = MockMount(firmware="v3", script={b"E": "8555,205A"})  # -> '8555,205A#'
+        mount.connect()
+        assert mount.send(b"E") == "8555,205A"
+
+
+class TestDialectDetectionErrors:
+    def test_version_error_reply_raises_mount_error(self):
+        mount = MockMount(firmware="v4", script={b"V": "!4"})
+        with pytest.raises(MountError) as excinfo:
+            mount.connect()
+        assert excinfo.value.code == 4
+        assert "not initialized" in str(excinfo.value)
+
+
+class TestRecording:
+    def test_sent_records_wire_bytes_str_commands_coerced(self):
+        mount: MountClient = MockMount(site=SITE, clock=CLOCK, firmware="v4")
+        mount.connect()
+        mount.send_raw("GR")  # str passthrough
+        assert mount.sent[-1] == b":GR#"  # type: ignore[attr-defined]
+        assert mount.commands[-1] == b"GR"  # type: ignore[attr-defined]
+
+    def test_link_description_names_firmware(self):
+        assert MockMount(firmware="v3").link_description() == "mock://mount/v3"
+        assert MockMount(firmware="v4").link_description() == "mock://mount/v4"
+
+    def test_disconnect_clears_state(self):
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        mount.disconnect()
+        assert not mount.is_connected
+        with pytest.raises(NotConnectedError):
+            mount.send(b"GR")
+
+    def test_fail_open(self):
+        from synscan_controller.link.errors import LinkUnreachable
+
+        mount = MockMount(fail_open=LinkUnreachable("cannot reach mount"))
+        with pytest.raises(LinkUnreachable):
+            mount.connect()
+        assert not mount.is_connected

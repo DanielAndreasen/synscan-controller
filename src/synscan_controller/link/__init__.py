@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from .client import MountClient, MountStatus, SynScanClient, build_client
 from .codec import (
+    DIALECTS,
+    Dialect,
+    ProtocolDialect,
     ProtocolError,
     Reply,
     ReplyReader,
     encode_command,
+    get_dialect,
     parse_replies,
     parse_reply,
+    sniff_dialect,
 )
 from .errors import (
     LinkError,
@@ -28,7 +33,9 @@ from .transport import (
 )
 
 __all__ = [
+    "DIALECTS",
     "AutoTransport",
+    "Dialect",
     "LinkError",
     "LinkTimeout",
     "LinkUnreachable",
@@ -37,6 +44,7 @@ __all__ = [
     "MountError",
     "MountStatus",
     "NotConnectedError",
+    "ProtocolDialect",
     "ProtocolError",
     "Reply",
     "ReplyReader",
@@ -46,7 +54,9 @@ __all__ = [
     "UdpTransport",
     "build_client",
     "encode_command",
+    "get_dialect",
     "make_transport",
     "parse_replies",
     "parse_reply",
+    "sniff_dialect",
 ]

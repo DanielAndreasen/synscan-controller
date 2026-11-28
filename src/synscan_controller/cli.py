@@ -101,10 +101,12 @@ def _cmd_connect(config: Config, factory: MountFactory) -> int:
         print(f"Already connected: {_session.link_description()}")
         return 0
     client = factory(config)
-    client.connect()  # pushes site coordinates + local time on every connect
+    client.connect()  # detects dialect, pushes site coordinates + local time
     _session = client
     site = config.site
+    detected = "auto-detected" if config.protocol == "auto" else "forced by config"
     print(f"Connected: {client.link_description()}")
+    print(f"Protocol:  {client.dialect_name} ({detected})")
     print(f"Mount version: {client.get_version()}")
     if client.site is not None:
         offset = site.utc_offset(client.now())
@@ -139,14 +141,18 @@ def _cmd_status(config: Config, factory: MountFactory) -> int:
         status = client.get_status()
         ra = codec.format_hms(status.ra_hours)
         dec = codec.format_dms(status.dec_deg)
+        if status.tracking_rate_qas is None:
+            rate = "n/a (v3 protocol has no tracking-rate query)"
+        else:
+            rate = (
+                f"{status.tracking_rate_arcsec_per_sec:.3f} arcsec/s "
+                f"({status.tracking_rate_qas} quarter-arcsec/s)"
+            )
         print(f"Link:      {client.link_description()}")
+        print(f"Protocol:  {client.dialect_name}")
         print(f"RA:        {ra} ({status.ra_hours:.4f} h)")
         print(f"Dec:       {dec} ({status.dec_deg:.4f} deg)")
-        print(
-            f"Tracking:  {status.tracking_mode_name} (mode {status.tracking_mode}), "
-            f"{status.tracking_rate_arcsec_per_sec:.3f} arcsec/s "
-            f"({status.tracking_rate_qas} quarter-arcsec/s)"
-        )
+        print(f"Tracking:  {status.tracking_mode_name} (mode {status.tracking_mode}), {rate}")
         alignment = (
             f"{status.alignment_stars}-star aligned"
             if status.aligned
@@ -168,7 +174,11 @@ def _cmd_raw(config: Config, factory: MountFactory, text: str) -> int:
         return 2
     client, owned = _ensure_client(config, factory)
     try:
-        reply = client.send_raw(body)
+        try:
+            reply = client.send_raw(body)
+        except ProtocolError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     finally:
         if owned:
             client.disconnect()
@@ -207,6 +217,9 @@ def main(
             return _cmd_raw(cfg, factory, args.command)
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
+        return 1
+    except ProtocolError as e:
+        print(f"protocol error: {e}", file=sys.stderr)
         return 1
     parser = build_parser()
     parser.print_help()

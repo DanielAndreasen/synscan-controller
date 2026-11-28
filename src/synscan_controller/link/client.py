@@ -7,9 +7,12 @@ A :class:`MountClient` sends SynScan ``':'``-commands and reads
   :4030 primary, UDP :11880 fallback);
 * :class:`.mock_mount.MockMount` — scriptable in-process double for tests.
 
-On every :meth:`MountClient.connect` the client pushes the configured
-site (longitude, latitude, timezone) and the local date/time to the
-mount, per the protocol's set-long/lat/timezone/time commands.
+The mount's protocol dialect (v3 hex / v4 ASCII, see :mod:`.codec`) is
+auto-detected on :meth:`MountClient.connect` by sending ``:V#`` and
+inspecting the reply shape, unless forced via ``protocol="v3"|"v4"``.
+On every connect the client then pushes the configured site
+(longitude, latitude, timezone) and the local date/time to the mount,
+using the commands of the detected dialect.
 """
 
 from __future__ import annotations
@@ -21,11 +24,11 @@ from datetime import UTC, datetime, timedelta
 
 from ..config import Config, SiteConfig
 from . import codec
-from .codec import Reply
+from .codec import Dialect, ProtocolDialect, Reply
 from .errors import MountError, NotConnectedError
 from .transport import Transport, make_transport
 
-#: Tracking modes reported by the ``t`` command.
+#: Tracking modes reported by the tracking-mode query (both dialects).
 TRACKING_MODES = {0: "off", 1: "alt-az", 2: "equatorial", 3: "PEC"}
 
 
@@ -36,8 +39,8 @@ class MountStatus:
     ra_hours: float
     dec_deg: float
     tracking_mode: int
-    tracking_rate_qas: int  # quarter-arcseconds per second
-    alignment_stars: int  # 0 = not aligned, else 1..3 star alignment
+    tracking_rate_qas: int | None  # quarter-arcseconds per second; None in v3 (no such query)
+    alignment_stars: int  # 0 = not aligned, else 1..3 star alignment (v3: 0/1)
     slewing: bool
 
     @property
@@ -45,7 +48,9 @@ class MountStatus:
         return TRACKING_MODES.get(self.tracking_mode, f"mode {self.tracking_mode}")
 
     @property
-    def tracking_rate_arcsec_per_sec(self) -> float:
+    def tracking_rate_arcsec_per_sec(self) -> float | None:
+        if self.tracking_rate_qas is None:
+            return None
         return self.tracking_rate_qas / 4
 
     @property
@@ -61,13 +66,25 @@ class MountClient(ABC):
         *,
         site: SiteConfig | None = None,
         clock: Callable[[], datetime] | None = None,
+        protocol: str = "auto",
     ) -> None:
+        if protocol not in codec.PROTOCOL_SETTINGS:
+            raise ValueError(
+                f"protocol must be one of {codec.PROTOCOL_SETTINGS}, got {protocol!r}"
+            )
         self.site = site
+        self.protocol = protocol
+        self.dialect: ProtocolDialect | None = None
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
 
     def now(self) -> datetime:
         """Current time from the (injectable) clock."""
         return self._clock()
+
+    @property
+    def dialect_name(self) -> str:
+        """``"v3"``/``"v4"`` once connected, else ``"unknown"``."""
+        return self.dialect.name.value if self.dialect is not None else "unknown"
 
     @property
     @abstractmethod
@@ -79,32 +96,53 @@ class MountClient(ABC):
     @abstractmethod
     def _close(self) -> None: ...
 
-    def connect(self) -> None:
-        """Open the link and push site coordinates + local time to the mount.
+    @abstractmethod
+    def _transact(self, wire: bytes) -> bytes:
+        """Send framed command bytes, return the raw ``'#'``-terminated reply."""
 
-        The site/time push happens on *every* connect (idempotent on the
-        mount) so a freshly (re)connected mount always runs with our clock
-        and location.
+    def connect(self) -> None:
+        """Open the link, detect the protocol dialect, push site + time.
+
+        With ``protocol="auto"`` the dialect is detected from the ``:V#``
+        reply shape (see :func:`codec.sniff_dialect`).  The site/time push
+        happens on *every* connect (idempotent on the mount) so a freshly
+        (re)connected mount always runs with our clock and location.
         """
         if self.is_connected:
             return
         self._open()
+        if self.protocol == "auto":
+            self.dialect = self._detect_dialect()
+        else:
+            self.dialect = codec.get_dialect(self.protocol)
         if self.site is not None:
             self.push_site_and_time(self.site, self._clock())
+
+    def _detect_dialect(self) -> ProtocolDialect:
+        raw = self._transact(codec.encode_command(codec.CMD_VERSION))
+        if raw.endswith(b"#") and raw[:-1].startswith(b"!"):
+            # error replies are '!'-prefixed in both dialects
+            reply = codec.parse_reply(raw, Dialect.V4)
+            code = reply.error_code
+            raise MountError(code if code is not None else -1, codec.describe_error(code))
+        return codec.DIALECTS[codec.sniff_dialect(raw)]
 
     def disconnect(self) -> None:
         if self.is_connected:
             self._close()
 
-    @abstractmethod
-    def send_raw(self, command: str) -> Reply:
+    def send_raw(self, command: bytes | str) -> Reply:
         """Send a command body (without ``:``/``#``) and return the reply."""
+        if not self.is_connected or self.dialect is None:
+            raise NotConnectedError("not connected to a mount (run connect first)")
+        wire = codec.encode_command(command)
+        return self.dialect.parse_reply(self._transact(wire))
 
-    def send(self, command: str) -> str:
+    def send(self, command: bytes | str) -> str:
         """Send a command and return the payload; raise on error replies."""
         reply = self.send_raw(command)
         if not reply.ok:
-            code = reply.error_code
+            code = reply.error_code  # ProtocolError on a non-hex code
             raise MountError(code if code is not None else -1, codec.describe_error(code))
         return reply.payload
 
@@ -112,67 +150,60 @@ class MountClient(ABC):
         """Human-readable description of the link endpoint."""
         return "mount"
 
-    # -- high-level queries -------------------------------------------------
+    # -- high-level queries (delegated to the detected dialect) -------------
+
+    def _d(self) -> ProtocolDialect:
+        if self.dialect is None:
+            raise NotConnectedError("not connected to a mount (run connect first)")
+        return self.dialect
 
     def get_version(self) -> str:
-        return codec.format_version(self.send(codec.cmd_get_version()))
-
-    def get_ra_hours(self) -> float:
-        return codec.parse_hms(self.send(codec.cmd_get_ra()))
-
-    def get_dec_deg(self) -> float:
-        return codec.parse_dms(self.send(codec.cmd_get_dec()))
+        return self._d().read_version(self.send)
 
     def get_ra_dec(self) -> tuple[float, float]:
-        return self.get_ra_hours(), self.get_dec_deg()
+        return self._d().read_ra_dec(self.send)
 
-    def get_tracking_rate_qas(self) -> int:
-        return codec.parse_tracking_rate(self.send(codec.cmd_get_tracking_rate()))
+    def get_ra_hours(self) -> float:
+        return self.get_ra_dec()[0]
+
+    def get_dec_deg(self) -> float:
+        return self.get_ra_dec()[1]
 
     def get_tracking_mode(self) -> int:
-        return int(self.send(codec.cmd_get_tracking_mode()), 10)
+        return self._d().read_tracking_mode(self.send)
+
+    def get_tracking_rate_qas(self) -> int | None:
+        return self._d().read_tracking_rate(self.send)
 
     def get_alignment_stars(self) -> int:
-        return int(self.send(codec.cmd_get_alignment()), 10)
+        return self._d().read_alignment_stars(self.send)
 
     def is_slewing(self) -> bool:
-        return self.send(codec.cmd_is_slewing()) == "1"
+        return self._d().read_slewing(self.send)
 
     def get_status(self) -> MountStatus:
+        ra_hours, dec_deg = self.get_ra_dec()
         return MountStatus(
-            ra_hours=self.get_ra_hours(),
-            dec_deg=self.get_dec_deg(),
+            ra_hours=ra_hours,
+            dec_deg=dec_deg,
             tracking_mode=self.get_tracking_mode(),
             tracking_rate_qas=self.get_tracking_rate_qas(),
             alignment_stars=self.get_alignment_stars(),
             slewing=self.is_slewing(),
         )
 
-    # -- site / time setters (pushed on every connect) ----------------------
-
-    def set_longitude(self, longitude: float) -> None:
-        self.send(codec.cmd_set_longitude(longitude))
-
-    def set_latitude(self, latitude: float) -> None:
-        self.send(codec.cmd_set_latitude(latitude))
-
-    def set_timezone_offset(self, offset: timedelta) -> None:
-        self.send(codec.cmd_set_timezone(offset))
-
-    def set_local_date(self, local: datetime) -> None:
-        self.send(codec.cmd_set_date(local))
-
-    def set_local_time(self, local: datetime) -> None:
-        self.send(codec.cmd_set_time(local))
+    # -- site / time push (on every connect, in the detected dialect) -------
 
     def push_site_and_time(self, site: SiteConfig, now: datetime) -> None:
         """Push longitude, latitude, timezone, local date and local time."""
         local = site.local_time(now)
-        self.set_longitude(site.longitude)
-        self.set_latitude(site.latitude)
-        self.set_timezone_offset(local.utcoffset() or timedelta(0))
-        self.set_local_date(local)
-        self.set_local_time(local)
+        self._d().push_site_and_time(
+            self.send,
+            longitude=site.longitude,
+            latitude=site.latitude,
+            local=local,
+            utc_offset=local.utcoffset() or timedelta(0),
+        )
 
 
 class SynScanClient(MountClient):
@@ -184,8 +215,9 @@ class SynScanClient(MountClient):
         *,
         site: SiteConfig | None = None,
         clock: Callable[[], datetime] | None = None,
+        protocol: str = "auto",
     ) -> None:
-        super().__init__(site=site, clock=clock)
+        super().__init__(site=site, clock=clock, protocol=protocol)
         self._transport = transport
 
     @property
@@ -198,11 +230,11 @@ class SynScanClient(MountClient):
     def _close(self) -> None:
         self._transport.close()
 
-    def send_raw(self, command: str) -> Reply:
+    def _transact(self, wire: bytes) -> bytes:
         if not self.is_connected:
             raise NotConnectedError("not connected to a mount (run connect first)")
-        self._transport.sendall(codec.encode_command(command))
-        return codec.parse_reply(self._transport.read_reply())
+        self._transport.sendall(wire)
+        return self._transport.read_reply()
 
     def link_description(self) -> str:
         return f"{self._transport.label}://{self._transport.describe()}"
@@ -213,5 +245,5 @@ def build_client(
 ) -> MountClient:
     """Build a real :class:`SynScanClient` from the loaded config."""
     return SynScanClient(
-        make_transport(config), site=config.site, clock=clock
+        make_transport(config), site=config.site, clock=clock, protocol=config.protocol
     )

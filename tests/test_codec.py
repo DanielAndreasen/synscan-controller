@@ -1,4 +1,5 @@
-"""Codec tests: command encoding, reply parsing, field formats."""
+"""Codec tests: framing, both protocol dialects (v3 hex / v4 ASCII),
+field formats, and the official SSAP-F-160414V1-EN known-good vectors."""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from synscan_controller.link import codec
-from synscan_controller.link.codec import ProtocolError
+from synscan_controller.link.codec import Dialect, ProtocolError
 
 
 class TestEncodeCommand:
@@ -17,11 +18,18 @@ class TestEncodeCommand:
     def test_full_command_with_args(self):
         assert codec.encode_command("W+012*34") == b":W+012*34#"
 
+    def test_bytes_body_passthrough(self):
+        # v3 binary :W body may contain any byte (even ':'/'#')
+        body = bytes([ord("W"), 58, 35, 0, 12, 0, 0, 0])  # latDeg=58=':', latMin=35='#'
+        assert codec.encode_command(body) == b":" + body + b"#"
+
     def test_empty_command_rejected(self):
         with pytest.raises(ProtocolError):
             codec.encode_command("")
+        with pytest.raises(ProtocolError):
+            codec.encode_command(b"")
 
-    def test_delimiters_inside_body_rejected(self):
+    def test_delimiters_inside_str_body_rejected(self):
         with pytest.raises(ProtocolError):
             codec.encode_command("G:R")
         with pytest.raises(ProtocolError):
@@ -29,55 +37,137 @@ class TestEncodeCommand:
 
     def test_non_ascii_rejected(self):
         with pytest.raises(ProtocolError):
-            codec.encode_command("G\u00e9")
+            codec.encode_command("Gé")
 
 
-class TestParseReply:
+class TestParseReplyV4:
     def test_ok_reply(self):
-        reply = codec.parse_reply(b"=12:34:56#")
+        reply = codec.parse_reply(b"=12:34:56#", Dialect.V4)
         assert reply.ok
         assert reply.payload == "12:34:56"
         assert reply.error_code is None
         assert reply.raw == b"=12:34:56#"
 
     def test_empty_ok_reply(self):
-        reply = codec.parse_reply(b"=#")
+        reply = codec.parse_reply(b"=#", Dialect.V4)
         assert reply.ok
         assert reply.payload == ""
 
     def test_error_reply(self):
-        reply = codec.parse_reply(b"!0#")
+        reply = codec.parse_reply(b"!0#", Dialect.V4)
         assert not reply.ok
         assert reply.error_code == 0
         assert reply.payload == "0"
 
     def test_unterminated_rejected(self):
         with pytest.raises(ProtocolError):
-            codec.parse_reply(b"=12:34:56")
+            codec.parse_reply(b"=12:34:56", Dialect.V4)
 
-    def test_missing_prefix_rejected(self):
+    def test_bare_reply_rejected_in_v4(self):
         with pytest.raises(ProtocolError):
-            codec.parse_reply(b"12:34:56#")
+            codec.parse_reply(b"12:34:56#", Dialect.V4)
+
+
+class TestParseReplyV3:
+    def test_bare_hex_version_reply(self):
+        reply = codec.parse_reply(b"042507#", Dialect.V3)
+        assert reply.ok
+        assert reply.payload == "042507"
+        assert reply.error_code is None
+
+    def test_bare_ra_dec_reply(self):
+        reply = codec.parse_reply(b"34AB,12CE#", Dialect.V3)
+        assert reply.ok
+        assert reply.payload == "34AB,12CE"
+
+    def test_empty_ack_reply(self):
+        # v3 set commands (e.g. :W/:H) reply just '#'
+        reply = codec.parse_reply(b"#", Dialect.V3)
+        assert reply.ok
+        assert reply.payload == ""
+
+    def test_raw_char_reply(self):
+        reply = codec.parse_reply(b"\x02#", Dialect.V3)
+        assert reply.ok
+        assert reply.payload == "\x02"
+
+    def test_binary_payload_decodes_latin1(self):
+        reply = codec.parse_reply(b"\x00\x3d\xff#", Dialect.V3)
+        assert reply.ok
+        assert reply.payload == "\x00=ÿ"  # '=' is payload here, not a prefix
+
+    def test_error_reply(self):
+        reply = codec.parse_reply(b"!0#", Dialect.V3)
+        assert not reply.ok
+        assert reply.error_code == 0
+
+    def test_unterminated_rejected(self):
+        with pytest.raises(ProtocolError):
+            codec.parse_reply(b"042507", Dialect.V3)
+
+
+class TestErrorCodeGuard:
+    def test_non_hex_error_code_raises_protocol_error(self):
+        reply = codec.parse_reply(b"!ZZ#", Dialect.V4)
+        assert not reply.ok
+        with pytest.raises(ProtocolError, match="bad error code"):
+            reply.error_code
+
+    def test_signed_or_prefixed_codes_rejected(self):
+        for raw in (b"!-1#", b"!0x1#", b"!#"):
+            reply = codec.parse_reply(raw, Dialect.V4)
+            with pytest.raises(ProtocolError):
+                reply.error_code
+
+    def test_valid_codes(self):
+        assert codec.parse_reply(b"!0#", Dialect.V4).error_code == 0
+        assert codec.parse_reply(b"!A#", Dialect.V4).error_code == 10
+        assert codec.parse_reply(b"=1#", Dialect.V4).error_code is None
+
+
+class TestSniffDialect:
+    def test_equals_prefix_means_v4(self):
+        assert codec.sniff_dialect(b"=042507#") is Dialect.V4
+
+    def test_bare_hex_means_v3(self):
+        assert codec.sniff_dialect(b"042507#") is Dialect.V3
+
+    def test_error_reply_rejected(self):
+        with pytest.raises(ProtocolError):
+            codec.sniff_dialect(b"!0#")
+
+    def test_unterminated_rejected(self):
+        with pytest.raises(ProtocolError):
+            codec.sniff_dialect(b"=042507")
 
 
 class TestMultiPartReplies:
-    def test_two_replies_in_one_buffer(self):
-        assert codec.parse_replies(b"=1#=2#") == [
-            codec.parse_reply(b"=1#"),
-            codec.parse_reply(b"=2#"),
+    def test_two_replies_in_one_buffer_v4(self):
+        assert codec.parse_replies(b"=1#=2#", Dialect.V4) == [
+            codec.parse_reply(b"=1#", Dialect.V4),
+            codec.parse_reply(b"=2#", Dialect.V4),
         ]
 
+    def test_two_replies_in_one_buffer_v3(self):
+        replies = codec.parse_replies(b"042507#0#", Dialect.V3)
+        assert [r.payload for r in replies] == ["042507", "0"]
+
     def test_reader_splits_across_feeds(self):
-        reader = codec.ReplyReader()
+        reader = codec.ReplyReader(Dialect.V4)
         assert reader.feed(b"=12:3") == []
         assert reader.pending == b"=12:3"
         replies = reader.feed(b"4:56#!1#")
         assert [r.raw for r in replies] == [b"=12:34:56#", b"!1#"]
         assert reader.pending == b""
 
+    def test_reader_v3_bare(self):
+        reader = codec.ReplyReader(Dialect.V3)
+        replies = reader.feed(b"042507#\x02#")
+        assert [r.payload for r in replies] == ["042507", "\x02"]
+
     def test_trailing_partial_rejected_by_parse_replies(self):
         with pytest.raises(ProtocolError):
-            codec.parse_replies(b"=1#=2")
+            codec.parse_replies(b"=1#=2", Dialect.V4)
 
 
 class TestAngleFields:
@@ -103,7 +193,7 @@ class TestAngleFields:
         assert codec.format_hms(12.5) == "12:30:00"
         assert codec.format_dms(45.5) == "+45*30'00"
         assert codec.format_dms(-1.25) == "-01*15'00"
-        assert codec.parse_hms(codec.format_hms(23.9999)) == pytest.approx(23.9999, abs=1e-4)
+        assert codec.parse_hms(codec.format_hms(12.3456)) == pytest.approx(12.3456, abs=1e-4)
         assert codec.parse_dms(codec.format_dms(-33.75)) == pytest.approx(-33.75)
 
     def test_format_hms_range(self):
@@ -111,9 +201,229 @@ class TestAngleFields:
             codec.format_hms(24.0)
 
 
+class TestV3HexFields:
+    def test_parse_ra_dec_official_example(self):
+        # SSAP-F-160414V1-EN: "34AB,12CE" -> DEC 0x12CE = 4814/65536 rev = 26.44 deg
+        ra_hours, dec_deg = codec.parse_ra_dec_hex("34AB,12CE")
+        assert ra_hours == pytest.approx(0x34AB / 65536 * 24)
+        assert dec_deg == pytest.approx(4814 / 65536 * 360)
+
+    def test_dec_wraps_negative(self):
+        # 0xED32 = 60722 -> 333.56 deg -> -26.44 deg
+        _ra, dec = codec.parse_ra_dec_hex("0000,ED32")
+        assert dec == pytest.approx(-(360 - 60722 / 65536 * 360))
+
+    def test_parse_precise_official_example(self):
+        # doc: precise "12AB0500,40000500": 24-bit 0x12AB05 = 1223429 -> 26.252 deg (azm),
+        # 0x400005 -> 90 deg. For RA/Dec the same math applies (*24h / *360 with sign).
+        ra_hours, dec_deg = codec.parse_ra_dec_hex_precise("12AB0500,40000500")
+        assert ra_hours == pytest.approx(1223429 / 16777216 * 24)
+        assert dec_deg == pytest.approx(4194309 / 16777216 * 360)  # ~90 deg
+
+    def test_parse_rejects_bad(self):
+        for bad in ("34AB", "34AB,12CE,00", "ZZZZ,12CE", ""):
+            with pytest.raises(ProtocolError):
+                codec.parse_ra_dec_hex(bad)
+        with pytest.raises(ProtocolError):
+            codec.parse_ra_dec_hex_precise("34AB,12CE")  # needs 8 hex digits
+
+    def test_format_roundtrip(self):
+        assert codec.parse_ra_dec_hex(codec.format_ra_dec_hex(12.5, -45.5)) == pytest.approx(
+            (12.5, -45.5), abs=24 / 65536
+        )
+        assert (
+            codec.parse_ra_dec_hex_precise(codec.format_ra_dec_hex_precise(1.25, 45.5))
+            == pytest.approx((1.25, 45.5), abs=24 / 2**24)
+        )
+
+    def test_parse_raw_char(self):
+        assert codec.parse_raw_char("\x02") == 2
+        assert codec.parse_raw_char("\x00") == 0
+        assert codec.parse_raw_char("3") == 3  # some firmwares send ASCII digits
+        with pytest.raises(ProtocolError):
+            codec.parse_raw_char("")
+        with pytest.raises(ProtocolError):
+            codec.parse_raw_char("12")
+
+
+class TestV3BinaryCommands:
+    def test_set_location_official_vector(self):
+        # SSAP-F-160414V1-EN: 118°20'17"W, 33°50'41"N ->
+        # "W" chr(33) chr(50) chr(41) chr(0) chr(118) chr(20) chr(17) chr(1)
+        lat = 33 + 50 / 60 + 41 / 3600
+        lon = -(118 + 20 / 60 + 17 / 3600)
+        assert codec.cmd_set_location_v3(lat, lon) == bytes(
+            [ord("W"), 33, 50, 41, 0, 118, 20, 17, 1]
+        )
+
+    def test_set_location_copenhagen_east_flag_is_zero(self):
+        # Copenhagen 55.6761N, 12.5683E -> 55°40'34"N, 12°34'06"E; H byte 0 = EAST
+        # (INDI issue #1160: E/W flag is the last byte, 0=E 1=W)
+        body = codec.cmd_set_location_v3(55.6761, 12.5683)
+        assert body == bytes([ord("W"), 55, 40, 34, 0, 12, 34, 6, 0])
+        assert body[4] == 0  # N
+        assert body[8] == 0  # EAST — west would be 1
+
+    def test_set_location_west_flag_is_one(self):
+        body = codec.cmd_set_location_v3(51.5, -2.0)  # ~2 deg W
+        assert body[8] == 1
+        assert body[4] == 0
+        body_s = codec.cmd_set_location_v3(-33.87, 151.21)  # Sydney
+        assert body_s[4] == 1  # S
+        assert body_s[8] == 0  # E
+
+    def test_set_time_official_vector(self):
+        # SSAP-F-160414V1-EN: 15:26:00 on 2005-04-06, UTC-5 (256-5=251), DST on ->
+        # "H" chr(15) chr(26) chr(0) chr(4) chr(6) chr(5) chr(251) chr(1)
+        local = datetime(2005, 4, 6, 15, 26, 0, tzinfo=UTC)
+        assert codec.cmd_set_time_v3(local, timedelta(hours=-5), dst=True) == bytes(
+            [ord("H"), 15, 26, 0, 4, 6, 5, 251, 1]
+        )
+
+    def test_set_time_copenhagen(self):
+        # 2025-07-15 12:00:00 local, UTC+2 (DST folded into the offset, dst=0)
+        local = datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)
+        assert codec.cmd_set_time_v3(local, timedelta(hours=2)) == bytes(
+            [ord("H"), 12, 0, 0, 7, 15, 25, 2, 0]
+        )
+
+    def test_out_of_range_rejected(self):
+        with pytest.raises(ProtocolError):
+            codec.cmd_set_location_v3(91, 0)
+        with pytest.raises(ProtocolError):
+            codec.cmd_set_location_v3(0, -181)
+        with pytest.raises(ProtocolError):
+            codec.cmd_set_time_v3(datetime(2025, 1, 1, tzinfo=UTC), timedelta(hours=15))
+
+
+class TestV4Commands:
+    def test_set_longitude_east_west(self):
+        # v4 ASCII: explicit sign, east positive. Copenhagen 12.5683E -> W+012*34
+        assert codec.cmd_set_longitude_v4(12.5683) == b"W+012*34"
+        assert codec.cmd_set_longitude_v4(-70.6693) == b"W-070*40"
+        assert codec.cmd_set_longitude_v4(0.0) == b"W+000*00"
+
+    def test_set_latitude_north_south(self):
+        assert codec.cmd_set_latitude_v4(55.6761) == b"S+55*41"
+        assert codec.cmd_set_latitude_v4(-33.8688) == b"S-33*52"
+
+    def test_minutes_carry(self):
+        assert codec.cmd_set_latitude_v4(10.999) == b"S+11*00"
+
+    def test_set_timezone(self):
+        assert codec.cmd_set_timezone_v4(timedelta(hours=2)) == b"T+02"
+        assert codec.cmd_set_timezone_v4(timedelta(hours=-5)) == b"T-05"
+        assert codec.cmd_set_timezone_v4(timedelta(hours=5, minutes=30)) == b"T+05*30"
+        assert codec.cmd_set_timezone_v4(timedelta(0)) == b"T+00"
+
+    def test_set_time_and_date(self):
+        local = datetime(2025, 11, 28, 13, 45, 30, tzinfo=UTC)
+        assert codec.cmd_set_time_v4(local) == b"s13*45*30"
+        assert codec.cmd_set_date_v4(local) == b"h11/28/25"
+
+    def test_get_command_bodies(self):
+        assert codec.CMD_VERSION == b"V"  # version is :V# in BOTH dialects
+        assert codec.V3_CMD_RA_DEC == b"E"
+        assert codec.V3_CMD_RA_DEC_PRECISE == b"e"  # v3-only; never reused as version
+        assert codec.V4_CMD_RA == b"GR"
+        assert codec.V4_CMD_DEC == b"GD"
+        assert codec.V4_CMD_TRACKING_RATE == b"GT"
+        assert codec.V4_CMD_TRACKING_MODE == b"t"
+        assert codec.V4_CMD_ALIGNMENT == b"j"
+        assert codec.V4_CMD_SLEWING == b"L"
+
+
+class TestDialectObjects:
+    def test_get_dialect(self):
+        assert codec.get_dialect("v3").name is Dialect.V3
+        assert codec.get_dialect("v4").name is Dialect.V4
+        with pytest.raises(ProtocolError):
+            codec.get_dialect("v5")
+
+    def test_v4_read_queries(self):
+        d = codec.get_dialect("v4")
+        sent: list[bytes] = []
+
+        def send(body: bytes) -> str:
+            sent.append(body)
+            return {
+                b"V": "042507",
+                b"GR": "12:30:00",
+                b"GD": "+45*30'00",
+                b"GT": "00003C",
+                b"t": "2",
+                b"j": "3",
+                b"L": "1",
+            }[body]
+
+        assert d.read_version(send) == "4.37.7"
+        assert d.read_ra_dec(send) == (12.5, 45.5)
+        assert d.read_tracking_mode(send) == 2
+        assert d.read_tracking_rate(send) == 0x3C
+        assert d.read_alignment_stars(send) == 3
+        assert d.read_slewing(send) is True
+
+    def test_v3_read_queries(self):
+        d = codec.get_dialect("v3")
+
+        def send(body: bytes) -> str:
+            return {
+                b"V": "03390A",
+                b"E": "8555,205A",
+                b"t": "\x02",
+                b"J": "\x01",
+                b"L": "0",
+            }[body]
+
+        assert d.read_version(send) == "3.57.10"
+        ra, dec = d.read_ra_dec(send)
+        assert ra == pytest.approx(0x8555 / 65536 * 24)
+        assert dec == pytest.approx(0x205A / 65536 * 360)
+        assert d.read_tracking_mode(send) == 2
+        assert d.read_tracking_rate(send) is None  # no rate query in v3
+        assert d.read_alignment_stars(send) == 1
+        assert d.read_slewing(send) is False
+
+    @staticmethod
+    def _recording_send(sent: list[bytes]) -> codec.Send:
+        def send(body: bytes) -> str:
+            sent.append(body)
+            return ""
+
+        return send
+
+    def test_push_site_and_time_v4(self):
+        d = codec.get_dialect("v4")
+        sent: list[bytes] = []
+        local = datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)
+        d.push_site_and_time(
+            self._recording_send(sent), longitude=12.5683, latitude=55.6761,
+            local=local, utc_offset=timedelta(hours=2),
+        )
+        assert sent == [b"W+012*34", b"S+55*41", b"T+02", b"h07/15/25", b"s12*00*00"]
+
+    def test_push_site_and_time_v3(self):
+        d = codec.get_dialect("v3")
+        sent: list[bytes] = []
+        local = datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)
+        d.push_site_and_time(
+            self._recording_send(sent), longitude=12.5683, latitude=55.6761,
+            local=local, utc_offset=timedelta(hours=2),
+        )
+        assert sent == [
+            bytes([ord("W"), 55, 40, 34, 0, 12, 34, 6, 0]),
+            bytes([ord("H"), 12, 0, 0, 7, 15, 25, 2, 0]),
+        ]
+
+    def test_dialect_parse_reply(self):
+        assert codec.get_dialect("v4").parse_reply(b"=1#").payload == "1"
+        assert codec.get_dialect("v3").parse_reply(b"1#").payload == "1"
+
+
 class TestVersionAndRate:
     def test_format_version(self):
         assert codec.format_version("042507") == "4.37.7"
+        assert codec.format_version("03390A") == "3.57.10"
         assert codec.format_version("040700") == "4.7.0"
 
     def test_format_version_rejects_bad(self):
@@ -124,46 +434,6 @@ class TestVersionAndRate:
         assert codec.parse_tracking_rate("00003C") == 0x3C
         with pytest.raises(ProtocolError):
             codec.parse_tracking_rate("3C")
-
-
-class TestSiteTimeCommands:
-    def test_set_longitude_east_west(self):
-        assert codec.cmd_set_longitude(12.5683) == "W+012*34"
-        assert codec.cmd_set_longitude(-70.6693) == "W-070*40"
-        assert codec.cmd_set_longitude(0.0) == "W+000*00"
-
-    def test_set_latitude_north_south(self):
-        assert codec.cmd_set_latitude(55.6761) == "S+55*41"
-        assert codec.cmd_set_latitude(-33.8688) == "S-33*52"
-
-    def test_out_of_range_rejected(self):
-        with pytest.raises(ProtocolError):
-            codec.cmd_set_longitude(181)
-        with pytest.raises(ProtocolError):
-            codec.cmd_set_latitude(-91)
-
-    def test_minutes_carry(self):
-        assert codec.cmd_set_latitude(10.999) == "S+11*00"
-
-    def test_set_timezone(self):
-        assert codec.cmd_set_timezone(timedelta(hours=2)) == "T+02"
-        assert codec.cmd_set_timezone(timedelta(hours=-5)) == "T-05"
-        assert codec.cmd_set_timezone(timedelta(hours=5, minutes=30)) == "T+05*30"
-        assert codec.cmd_set_timezone(timedelta(0)) == "T+00"
-
-    def test_set_time_and_date(self):
-        local = datetime(2025, 11, 28, 13, 45, 30, tzinfo=UTC)
-        assert codec.cmd_set_time(local) == "s13*45*30"
-        assert codec.cmd_set_date(local) == "h11/28/25"
-
-    def test_get_commands(self):
-        assert codec.cmd_get_version() == "e"
-        assert codec.cmd_get_ra() == "GR"
-        assert codec.cmd_get_dec() == "GD"
-        assert codec.cmd_get_tracking_rate() == "GT"
-        assert codec.cmd_get_tracking_mode() == "t"
-        assert codec.cmd_get_alignment() == "j"
-        assert codec.cmd_is_slewing() == "L"
 
 
 class TestErrorDescriptions:

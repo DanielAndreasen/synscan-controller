@@ -39,16 +39,57 @@ class TestConnect:
         out = capsys.readouterr().out
         assert rc == 0
         assert "Connected: mock://mount" in out
+        assert "Protocol:  v4 (auto-detected)" in out
         assert "Mount version: 4.37.7" in out
         assert "Site pushed: lat 55.6761, lon 12.5683" in out
         assert "UTC+02:00" in out
         assert "Local time pushed: 2025-07-15 12:00:00" in out
-        # site/time sent on every connect, as exact wire bytes
+        # :V# autodetect first, then site/time on every connect, exact wire bytes
+        assert mount.sent[0] == b":V#"
         assert codec.encode_command("W+012*34") in mount.sent
         assert codec.encode_command("S+55*41") in mount.sent
         assert codec.encode_command("T+02") in mount.sent
         assert codec.encode_command("h07/15/25") in mount.sent
         assert codec.encode_command("s12*00*00") in mount.sent
+
+    def test_connect_v3_firmware_autodetects_and_pushes_binary(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v3", version="03390A")
+        rc = cli.main(["--config", config_path, "connect"], mount_factory=make_factory(mount))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Protocol:  v3 (auto-detected)" in out
+        assert "Mount version: 3.57.10" in out
+        assert mount.sent[0] == b":V#"
+        assert mount.replies[0] == b"03390A#"  # bare hex reply -> v3
+        # site/time pushed as v3 binary :W/:H (Copenhagen, E flag = 0)
+        assert codec.encode_command(codec.cmd_set_location_v3(55.6761, 12.5683)) in mount.sent
+        assert codec.encode_command(bytes([0x48, 12, 0, 0, 7, 15, 25, 2, 0])) in mount.sent
+
+    def test_connect_forced_protocol_from_config(self, tmp_path, capsys):
+        path = tmp_path / "cfg.toml"
+        save_config(Config(site=SITE, protocol="v3"), path)
+        # factory builds the mount from the config, like build_client does
+        mounts: list[MockMount] = []
+
+        def factory(config: Config) -> MockMount:
+            mount = MockMount(
+                site=config.site,
+                clock=fixed_clock,
+                firmware="v3",
+                version="03390A",
+                protocol=config.protocol,
+            )
+            mounts.append(mount)
+            return mount
+
+        rc = cli.main(["--config", str(path), "connect"], mount_factory=factory)
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Protocol:  v3 (forced by config)" in out
+        mount = mounts[0]
+        assert mount.protocol == "v3"
+        # forced: no :V# autodetect round-trip; binary :W goes first
+        assert mount.commands[0] == codec.cmd_set_location_v3(55.6761, 12.5683)
 
     def test_connect_twice_reuses_session(self, config_path, capsys):
         mount = MockMount(site=SITE, clock=fixed_clock)
@@ -103,8 +144,30 @@ class TestStatus:
         assert rc == 0
         assert "RA:        12:30:00 (12.5000 h)" in out
         assert "Dec:       +45*30'00 (45.5000 deg)" in out
+        assert "Protocol:  v4" in out
         assert "Tracking:  equatorial (mode 2), 15.000 arcsec/s (60 quarter-arcsec/s)" in out
         assert "Alignment: 3-star aligned" in out
+        assert "Slewing:   no" in out
+
+    def test_status_v3_firmware(self, config_path, capsys):
+        mount = MockMount(
+            site=SITE,
+            clock=fixed_clock,
+            firmware="v3",
+            version="03390A",
+            ra_hours=0.0,
+            dec_deg=0.0,
+            tracking_mode=2,
+            alignment_stars=1,
+            slewing=False,
+        )
+        rc = cli.main(["--config", config_path, "status"], mount_factory=make_factory(mount))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Protocol:  v3" in out
+        assert "RA:        00:00:00 (0.0000 h)" in out
+        assert "Tracking:  equatorial (mode 2), n/a (v3 protocol has no tracking-rate query)" in out
+        assert "Alignment: 1-star aligned" in out
         assert "Slewing:   no" in out
 
     def test_status_slewing_and_not_aligned(self, config_path, capsys):
@@ -123,7 +186,7 @@ class TestStatus:
         # status connected (pushing site/time) then closed the one-shot link
         assert mount.connect_count == 1
         assert not mount.is_connected
-        assert any(c.startswith("W") for c in mount.commands)
+        assert any(c.startswith(b"W") for c in mount.commands)
 
 
 class TestRaw:
@@ -165,6 +228,14 @@ class TestConfigErrors:
         captured = capsys.readouterr()
         assert rc == 2
         assert "config error" in captured.err
+
+    def test_invalid_protocol_value(self, tmp_path, capsys):
+        bad = tmp_path / "bad.toml"
+        bad.write_text('protocol = "v9"\n', encoding="utf-8")
+        rc = cli.main(["--config", str(bad), "status"], mount_factory=lambda config: MockMount())
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "protocol" in captured.err
 
     def test_default_config_used_when_no_flag(self, capsys):
         # no --config: loads/creates the default under the isolated XDG home

@@ -28,6 +28,7 @@ class TestLoadConfig:
         assert config.port == 4030
         assert config.udp_port == 11880
         assert config.transport == "auto"
+        assert config.protocol == "auto"
         assert config.timeout == 5.0
         assert isinstance(config.site, SiteConfig)
 
@@ -38,12 +39,14 @@ class TestLoadConfig:
             port=4031,
             udp_port=11881,
             transport="udp",
+            protocol="v3",
             timeout=2.5,
             site=SiteConfig(latitude=-33.8688, longitude=151.2093, timezone="Australia/Sydney"),
         )
         save_config(config, path)
         loaded = load_config(path)
         assert loaded == config
+        assert loaded.protocol == "v3"
 
     def test_env_var_path(self, tmp_path, monkeypatch):
         path = tmp_path / "env.toml"
@@ -70,6 +73,21 @@ class TestLoadConfig:
         path.write_text('transport = "carrier-pigeon"\n', encoding="utf-8")
         with pytest.raises(ConfigError, match="transport"):
             load_config(path)
+
+    def test_invalid_protocol(self, tmp_path):
+        path = tmp_path / "c.toml"
+        path.write_text('protocol = "v9"\n', encoding="utf-8")
+        with pytest.raises(ConfigError, match="protocol"):
+            load_config(path)
+
+    def test_protocol_rendered_and_parsed(self):
+        import tomllib
+
+        for protocol in ("auto", "v3", "v4"):
+            config = Config(protocol=protocol)
+            data = tomllib.loads(render_toml(config))
+            assert data["protocol"] == protocol
+        assert 'protocol = "auto"' in render_toml(Config())
 
     def test_invalid_latitude(self, tmp_path):
         path = tmp_path / "c.toml"
