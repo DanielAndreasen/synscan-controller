@@ -51,3 +51,36 @@ uv tool run ty check             # typecheck
 
 Layout: src layout (`src/synscan_controller/`), tests in `tests/`. CI
 (`.github/workflows/ci.yml`) runs the same commands on push and PR.
+
+### Live smoke test against real hardware (slow, skipped by default)
+
+`tests/test_live_smoke.py` is an end-to-end smoke test against a **real**
+mount (SynScan WiFi adapter in station mode on your LAN): connect with
+protocol-dialect autodetect, read version + status, one `goto` to a safe
+bright star (a catalog star that is up right now), then `park`. It is marked
+`pytest.mark.slow` and **skipped by default** — the headless suite never
+touches hardware, and `-m "not slow"` deselects it entirely.
+
+To run it against real hardware:
+
+1. Make the mount's host known to the controller — any of:
+   - `synscan-controller discover --save` (scans the LAN and writes the
+     found host/port/transport to `~/.config/synscan-controller/config.toml`),
+   - set `host = "192.168.x.y"` in that config.toml by hand (`--config PATH`
+     or `$SYNSCAN_CONTROLLER_CONFIG` also work),
+   - or export `SYNSCAN_CONTROLLER_HOST=192.168.x.y` (overrides the host for
+     the test only).
+2. Enable the slow tests and run:
+
+   ```sh
+   SYNSCAN_LIVE_TEST=1 uv run pytest tests/test_live_smoke.py -q
+   # or equivalently:
+   uv run pytest tests/test_live_smoke.py -q --run-slow
+   # or the whole suite including the live test:
+   SYNSCAN_LIVE_TEST=1 uv run pytest -q -n auto
+   ```
+
+   Without `SYNSCAN_LIVE_TEST=1` / `--run-slow` the test is skipped; the
+   slews are real, so expect it to take minutes, and only run it where the
+   mount can move freely.
+
