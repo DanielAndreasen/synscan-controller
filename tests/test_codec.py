@@ -529,3 +529,132 @@ class TestGotoCommandBuilders:
 
         codec.DIALECTS[Dialect.V4].goto_target(record, ra_hours=12.5, dec_deg=-45.5)
         assert sent == [b"Sr12:30:00", b"Sd-45*30'00", b"MS"]
+
+
+class TestSlewCommandBuilders:
+    """Directional slew (nudge) + stop command builders.
+
+    v3 (SSAP-F-160414V1-EN v3.3 "Motor Control Commands"): the ``:P``
+    motor passthrough, an 8-byte body ``P <mode> <axis> <dir> <b4..b7>``
+    framed ``:P…#``; the mount acks with a bare ``#``.
+
+    * mode 2 = fixed rate: ``P chr(2) chr(axis) chr(dir) chr(rate) chr(0)
+      chr(0) chr(0)`` — rate index 1..9, **0 = stop**; dir 36 (0x24) =
+      positive, 37 (0x25) = negative; axis 0x10 = Azm/RA, 0x11 = Alt/Dec.
+    * mode 3 = variable rate in quarter-arcsec/s: ``P chr(3) chr(axis)
+      chr(6|7) chr(hi) chr(lo) chr(0) chr(0)`` — 6 = positive, 7 = negative;
+      rate = round(arcsec/s * 4) as 16-bit big-endian (official example:
+      150 arcsec/s -> hi=0x02, lo=0x58).
+
+    Direction mapping (equatorial, per INDI synscandriver.cpp
+    ``!m_isAltAz``): N = Dec axis positive, S = Dec negative,
+    W = RA axis positive, E = RA negative.
+
+    Stop: ``:M#`` = "Cancel GOTO" (SSAP-F-160414V1-EN Misc table; INDI
+    Abort sends ``M``) **plus** a rate-0 ``:P`` on each axis to halt manual
+    slews (INDI legacy MOTION_STOP = ``P chr(2) chr(axis) chr(37) chr(0)…``).
+
+    The v4 ASCII dialect accepts the same ``:P``/``:M`` command bytes (INDI
+    synscandriver.cpp drives WiFi-attached v4 mounts exactly this way);
+    only the reply framing differs (bare ``#`` in v3, ``=#`` in v4).
+    """
+
+    def test_direction_enum_axis_and_sign(self):
+        assert codec.SlewDirection.NORTH.axis == 0x11
+        assert codec.SlewDirection.SOUTH.axis == 0x11
+        assert codec.SlewDirection.EAST.axis == 0x10
+        assert codec.SlewDirection.WEST.axis == 0x10
+        assert codec.SlewDirection.NORTH.positive
+        assert not codec.SlewDirection.SOUTH.positive
+        assert not codec.SlewDirection.EAST.positive
+        assert codec.SlewDirection.WEST.positive
+
+    def test_coerce_slew_direction_accepts_case_insensitive(self):
+        assert codec.coerce_slew_direction("N") is codec.SlewDirection.NORTH
+        assert codec.coerce_slew_direction("s") is codec.SlewDirection.SOUTH
+        assert codec.coerce_slew_direction(" e ") is codec.SlewDirection.EAST
+        assert codec.coerce_slew_direction(codec.SlewDirection.WEST) is codec.SlewDirection.WEST
+
+    def test_coerce_slew_direction_rejects_bad_input(self):
+        for bad in ("X", "", "NE", "up", None):
+            with pytest.raises(ProtocolError, match="direction"):
+                codec.coerce_slew_direction(bad)
+
+    def test_cmd_slew_variable_pinned_bytes_all_directions(self):
+        # 150 arcsec/s -> 600 quarter-arcsec/s = 0x0258 (official PDF example)
+        assert codec.cmd_slew_variable("N", 150.0) == b"P\x03\x11\x06\x02\x58\x00\x00"
+        assert codec.cmd_slew_variable("S", 150.0) == b"P\x03\x11\x07\x02\x58\x00\x00"
+        assert codec.cmd_slew_variable("W", 150.0) == b"P\x03\x10\x06\x02\x58\x00\x00"
+        assert codec.cmd_slew_variable("E", 150.0) == b"P\x03\x10\x07\x02\x58\x00\x00"
+        # 15.041 arcsec/s (sidereal) -> 60.164 -> round 60 = 0x003C
+        assert codec.cmd_slew_variable("E", 15.041) == b"P\x03\x10\x07\x00\x3c\x00\x00"
+
+    def test_cmd_slew_variable_on_the_wire(self):
+        assert (
+            codec.encode_command(codec.cmd_slew_variable("N", 150.0))
+            == b":P\x03\x11\x06\x02\x58\x00\x00#"
+        )
+
+    @pytest.mark.parametrize("rate", [0.0, -1.0, float("nan"), float("inf"), 16384.0, 1e9])
+    def test_cmd_slew_variable_rejects_bad_rates(self, rate):
+        with pytest.raises(ProtocolError, match="rate"):
+            codec.cmd_slew_variable("N", rate)
+
+    def test_cmd_slew_variable_accepts_max_protocol_rate(self):
+        # 16383.75 arcsec/s -> 65535 quarter-arcsec/s = 0xFFFF
+        assert codec.cmd_slew_variable("N", 16383.75) == b"P\x03\x11\x06\xff\xff\x00\x00"
+
+    def test_cmd_slew_fixed_pinned_bytes(self):
+        assert codec.cmd_slew_fixed("N", 6) == b"P\x02\x11\x24\x06\x00\x00\x00"
+        assert codec.cmd_slew_fixed("S", 9) == b"P\x02\x11\x25\x09\x00\x00\x00"
+        assert codec.cmd_slew_fixed("W", 1) == b"P\x02\x10\x24\x01\x00\x00\x00"
+        assert codec.cmd_slew_fixed("E", 3) == b"P\x02\x10\x25\x03\x00\x00\x00"
+
+    @pytest.mark.parametrize("rate", [0, 10, -1, 2.5, "6", True])
+    def test_cmd_slew_fixed_rejects_bad_rate_index(self, rate):
+        with pytest.raises(ProtocolError, match="rate"):
+            codec.cmd_slew_fixed("N", rate)
+
+    def test_cmd_stop_axis_pinned_bytes(self):
+        # rate-0 fixed passthrough, dir byte 0x25 (37) as in INDI legacy MOTION_STOP
+        assert codec.cmd_stop_axis(codec.AXIS_RA_AZM) == b"P\x02\x10\x25\x00\x00\x00\x00"
+        assert codec.cmd_stop_axis(codec.AXIS_DEC_ALT) == b"P\x02\x11\x25\x00\x00\x00\x00"
+        with pytest.raises(ProtocolError, match="axis"):
+            codec.cmd_stop_axis(0x99)
+
+    def test_abort_letter(self):
+        assert codec.CMD_ABORT_SLEW == b"M"
+        assert codec.encode_command(codec.CMD_ABORT_SLEW) == b":M#"
+
+    def test_decode_passthrough_direction_roundtrip(self):
+        for d in codec.SlewDirection:
+            body_fixed = codec.cmd_slew_fixed(d, 5)
+            body_var = codec.cmd_slew_variable(d, 100.0)
+            assert codec.decode_passthrough_direction(body_fixed[2], body_fixed[3]) is d
+            assert codec.decode_passthrough_direction(body_var[2], body_var[3]) is d
+
+    @pytest.mark.parametrize("dialect", [Dialect.V3, Dialect.V4])
+    def test_dialect_start_slew_sends_variable_passthrough(self, dialect):
+        sent: list[bytes] = []
+
+        def record(body: bytes) -> str:
+            sent.append(body)
+            return ""
+
+        codec.DIALECTS[dialect].start_slew(record, direction="N", rate_arcsec_per_sec=150.0)
+        assert sent == [b"P\x03\x11\x06\x02\x58\x00\x00"]
+
+    @pytest.mark.parametrize("dialect", [Dialect.V3, Dialect.V4])
+    def test_dialect_stop_motion_aborts_then_stops_both_axes(self, dialect):
+        sent: list[bytes] = []
+
+        def record(body: bytes) -> str:
+            sent.append(body)
+            return ""
+
+        codec.DIALECTS[dialect].stop_motion(record)
+        assert sent == [
+            b"M",  # :M# Cancel GOTO / abort slew
+            b"P\x02\x10\x25\x00\x00\x00\x00",  # stop RA/Azm axis
+            b"P\x02\x11\x25\x00\x00\x00\x00",  # stop Dec/Alt axis
+        ]

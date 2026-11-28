@@ -25,6 +25,13 @@ the ``:V#`` reply (``=``-prefixed ⇒ v4, bare hex ⇒ v3); see
 :func:`sniff_dialect`.  Note ``:e#`` means *precise RA/Dec* in v3 and is
 never reused for another purpose (version is ``:V#`` in both dialects).
 
+Directional slews (nudge) and stop share one command family in both
+dialects (SSAP-F-160414V1-EN; INDI synscandriver.cpp): the ``:P`` motor
+passthrough (``:P chr(2|3) chr(axis) chr(dir) …#`` — fixed handset rate
+or variable quarter-arcsec/s rate) and ``:M#`` (Cancel GOTO / abort),
+plus rate-0 ``:P`` per axis to stop manual slews — see
+:func:`cmd_slew_variable`, :func:`cmd_slew_fixed`, :func:`cmd_stop_axis`.
+
 Angle conventions — v4 ASCII: RA ``HH:MM:SS``, Dec ``sDD*MM'SS``, site
 longitude ``W±ddd*mm`` (east positive), latitude ``S±dd*mm``.  v3 binary
 ``:W``: ``W`` + latD latM latS N/S(0=N,1=S) lonD lonM lonS E/W(**0=E**,1=W)
@@ -523,6 +530,142 @@ def cmd_set_time_v4(local: datetime) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Directional slew (nudge) + stop: the :P motor passthrough and :M abort
+# ---------------------------------------------------------------------------
+
+#: Motor axis bytes of the ``:P`` passthrough (SSAP-F-160414V1-EN).
+AXIS_RA_AZM = 0x10  # azimuth / RA axis
+AXIS_DEC_ALT = 0x11  # altitude / Dec axis
+
+#: ``:P…#`` motor passthrough — 8-byte body ``P <mode> <axis> <dir> <b4..b7>``.
+#: Mode 2 = fixed handset rate (rate index 1..9, **0 = stop**), mode 3 =
+#: variable rate in quarter-arcsec/s (16-bit big-endian in b4..b5).  The
+#: mount acks with a bare ``#`` (v3) / ``=#`` (v4).  Both dialects accept
+#: these bytes (INDI synscandriver.cpp drives WiFi-attached mounts this way).
+CMD_MOTOR_PASSTHROUGH = b"P"
+
+#: ``:M#`` — "Cancel GOTO" (SSAP-F-160414V1-EN Misc commands); INDI's
+#: Abort() sends ``M``.  Aborts any in-progress slew/goto in both dialects.
+CMD_ABORT_SLEW = b"M"
+
+# Direction bytes inside the :P body: fixed mode uses 36 (0x24) = positive /
+# 37 (0x25) = negative; variable mode uses 6 = positive / 7 = negative.
+MOTOR_DIR_FIXED_POS = 0x24
+MOTOR_DIR_FIXED_NEG = 0x25
+MOTOR_DIR_VAR_POS = 0x06
+MOTOR_DIR_VAR_NEG = 0x07
+
+#: Highest variable slew rate the 16-bit quarter-arcsec/s field can carry.
+MAX_SLEW_RATE_ARCSEC_PER_SEC = 0xFFFF / 4  # 16383.75 arcsec/s
+
+
+class SlewDirection(Enum):
+    """Cardinal nudge directions.
+
+    Axis/sign mapping is the *equatorial* one from INDI synscandriver.cpp
+    (``!m_isAltAz``): N = Dec axis positive, S = Dec negative, W = RA axis
+    positive, E = RA negative.
+    """
+
+    NORTH = "N"
+    SOUTH = "S"
+    EAST = "E"
+    WEST = "W"
+
+    @property
+    def axis(self) -> int:
+        """Motor axis byte: Dec/Alt (0x11) for N/S, RA/Azm (0x10) for E/W."""
+        return AXIS_DEC_ALT if self in (SlewDirection.NORTH, SlewDirection.SOUTH) else AXIS_RA_AZM
+
+    @property
+    def positive(self) -> bool:
+        """Sign of the slew: N and W are positive (equatorial mapping)."""
+        return self in (SlewDirection.NORTH, SlewDirection.WEST)
+
+
+def coerce_slew_direction(value: object) -> SlewDirection:
+    """Coerce user input (``"N"``/``"s"``/…, case-insensitive) to a SlewDirection."""
+    if isinstance(value, SlewDirection):
+        return value
+    if isinstance(value, str):
+        try:
+            return SlewDirection(value.strip().upper())
+        except ValueError:
+            pass
+    raise ProtocolError(f"invalid nudge direction {value!r}: use one of N, S, E, W")
+
+
+def decode_passthrough_direction(axis: int, dir_byte: int) -> SlewDirection:
+    """Inverse of the SlewDirection axis/sign mapping: decode the axis and
+    direction bytes of a ``:P`` body back to a :class:`SlewDirection`."""
+    positive = dir_byte in (MOTOR_DIR_FIXED_POS, MOTOR_DIR_VAR_POS)
+    for direction in SlewDirection:
+        if direction.axis == axis and direction.positive == positive:
+            return direction
+    raise ProtocolError(f"unknown motor axis/direction bytes: {axis:#x}, {dir_byte:#x}")
+
+
+def validate_slew_rate(rate_arcsec_per_sec: float) -> int:
+    """Validate a slew rate in arcsec/s; return it in quarter-arcsec/s.
+
+    The variable-rate ``:P`` field is 16-bit quarter-arcsec/s, so the rate
+    must be positive and at most 16383.75 arcsec/s.
+    """
+    if not isinstance(rate_arcsec_per_sec, (int, float)) or isinstance(rate_arcsec_per_sec, bool):
+        raise ProtocolError(f"slew rate must be a number of arcsec/s, got {rate_arcsec_per_sec!r}")
+    if not math.isfinite(rate_arcsec_per_sec) or rate_arcsec_per_sec <= 0:
+        raise ProtocolError(
+            f"slew rate must be a positive finite arcsec/s value, got {rate_arcsec_per_sec!r}"
+        )
+    qas = round(rate_arcsec_per_sec * 4)
+    if not 1 <= qas <= 0xFFFF:
+        raise ProtocolError(
+            f"slew rate {rate_arcsec_per_sec} arcsec/s out of range "
+            f"(max {MAX_SLEW_RATE_ARCSEC_PER_SEC} arcsec/s)"
+        )
+    return qas
+
+
+def cmd_slew_fixed(direction: SlewDirection | str, rate_index: int) -> bytes:
+    """Fixed-rate ``:P`` body ``P chr(2) chr(axis) chr(dir) chr(rate) 0 0 0``.
+
+    ``rate_index`` is the handset rate 1..9 (0 would mean stop — use
+    :func:`cmd_stop_axis` for that).  SSAP-F-160414V1-EN "Set fixed
+    slewing rate"; INDI synscandriver.cpp slewFixedRate().
+    """
+    d = coerce_slew_direction(direction)
+    if not isinstance(rate_index, int) or isinstance(rate_index, bool) or not 1 <= rate_index <= 9:
+        raise ProtocolError(f"fixed slew rate index must be an int 1..9, got {rate_index!r}")
+    dir_byte = MOTOR_DIR_FIXED_POS if d.positive else MOTOR_DIR_FIXED_NEG
+    return bytes([ord("P"), 2, d.axis, dir_byte, rate_index, 0, 0, 0])
+
+
+def cmd_slew_variable(direction: SlewDirection | str, arcsec_per_sec: float) -> bytes:
+    """Variable-rate ``:P`` body ``P chr(3) chr(axis) chr(6|7) chr(hi) chr(lo) 0 0``.
+
+    The rate is ``round(arcsec_per_sec * 4)`` quarter-arcsec/s, 16-bit
+    big-endian.  Official SSAP-F-160414V1-EN example: 150 arcsec/s ->
+    hi=0x02, lo=0x58.  INDI synscandriver.cpp slewVariableRate().
+    """
+    d = coerce_slew_direction(direction)
+    qas = validate_slew_rate(arcsec_per_sec)
+    dir_byte = MOTOR_DIR_VAR_POS if d.positive else MOTOR_DIR_VAR_NEG
+    return bytes([ord("P"), 3, d.axis, dir_byte, (qas >> 8) & 0xFF, qas & 0xFF, 0, 0])
+
+
+def cmd_stop_axis(axis: int) -> bytes:
+    """Rate-0 ``:P`` body stopping one motor axis (rate 0 = stop).
+
+    ``P chr(2) chr(axis) chr(37) chr(0) chr(0) chr(0) chr(0)`` — exactly
+    INDI synscandriverlegacy.cpp's MOTION_STOP.  The direction byte is
+    irrelevant at rate 0; 37 (0x25) is what INDI sends.
+    """
+    if axis not in (AXIS_RA_AZM, AXIS_DEC_ALT):
+        raise ProtocolError(f"unknown motor axis {axis:#x}: expected 0x10 (RA/Azm) or 0x11 (Dec/Alt)")
+    return bytes([ord("P"), 2, axis, MOTOR_DIR_FIXED_NEG, 0, 0, 0, 0])
+
+
+# ---------------------------------------------------------------------------
 # Dialect objects: command set + reply interpretation per dialect
 # ---------------------------------------------------------------------------
 
@@ -598,6 +741,31 @@ class ProtocolDialect(ABC):
         local: datetime,
         utc_offset: timedelta,
     ) -> None: ...
+
+    def start_slew(
+        self, send: Send, *, direction: SlewDirection | str, rate_arcsec_per_sec: float
+    ) -> None:
+        """Start a directional slew (nudge) at ``rate_arcsec_per_sec``.
+
+        Both dialects use the same motor-passthrough command — ``:P`` with
+        a variable (quarter-arcsec/s) rate, per SSAP-F-160414V1-EN (v3) and
+        INDI synscandriver.cpp, which drives WiFi-attached v4 mounts with
+        the same bytes.  Only the ack framing differs (bare ``#`` in v3,
+        ``=#`` in v4).  The slew runs until stopped (:meth:`stop_motion`),
+        a goto, or another nudge.
+        """
+        send(cmd_slew_variable(direction, rate_arcsec_per_sec))
+
+    def stop_motion(self, send: Send) -> None:
+        """Immediately halt all motion, in both dialects.
+
+        Sends ``:M#`` (Cancel GOTO / abort slew — SSAP-F-160414V1-EN Misc;
+        INDI Abort) followed by a rate-0 ``:P`` on *each* motor axis, which
+        stops any manual passthrough slew (rate 0 = stop).
+        """
+        send(CMD_ABORT_SLEW)
+        send(cmd_stop_axis(AXIS_RA_AZM))
+        send(cmd_stop_axis(AXIS_DEC_ALT))
 
 
 class V3Dialect(ProtocolDialect):

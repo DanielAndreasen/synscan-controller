@@ -427,3 +427,109 @@ class TestGoto:
             mount.goto(0.0, -90.5)
         assert mount.commands == []  # nothing was sent
         assert not mount.slewing
+
+
+class TestNudgeStop:
+    """nudge: directional slew via the dialect's motor-passthrough command;
+    stop: abort (:M#) + rate-0 :P on both axes. Both dialects, pinned bytes."""
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_nudge_sends_variable_passthrough_and_starts_slew(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A")
+        mount.connect()
+        mount.commands.clear()
+        mount.sent.clear()
+        mount.replies.clear()
+        mount.nudge("N", rate_arcsec_per_sec=150.0)
+        # identical command bytes in both dialects; only the reply framing differs
+        assert mount.commands == [b"P\x03\x11\x06\x02\x58\x00\x00"]
+        assert mount.sent == [b":P\x03\x11\x06\x02\x58\x00\x00#"]
+        assert mount.replies == [b"#" if firmware == "v3" else b"=#"]
+        assert mount.slewing
+        assert mount.nudges == [("N", 3, 600)]  # direction, mode, quarter-arcsec/s
+
+    @pytest.mark.parametrize(
+        ("direction", "body"),
+        [
+            ("N", b"P\x03\x11\x06\x00\x3c\x00\x00"),
+            ("S", b"P\x03\x11\x07\x00\x3c\x00\x00"),
+            ("E", b"P\x03\x10\x07\x00\x3c\x00\x00"),
+            ("W", b"P\x03\x10\x06\x00\x3c\x00\x00"),
+        ],
+    )
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_nudge_all_directions_default_rate(self, firmware, direction, body):
+        mount = MockMount(firmware=firmware, version="03390A")
+        mount.connect()
+        mount.commands.clear()
+        mount.nudge(direction)  # default rate 15.041 arcsec/s -> 60 quarter-arcsec/s
+        assert mount.commands == [body]
+        assert mount.slewing
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_timed_nudge_holds_then_stops(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A")
+        mount.connect()
+        mount.commands.clear()
+        slept: list[float] = []
+        mount.nudge("E", rate_arcsec_per_sec=150.0, seconds=2.0, sleep=slept.append)
+        assert slept == [2.0]
+        assert mount.commands == [
+            b"P\x03\x10\x07\x02\x58\x00\x00",  # start E slew
+            b"M",  # :M# abort
+            b"P\x02\x10\x25\x00\x00\x00\x00",  # stop RA axis
+            b"P\x02\x11\x25\x00\x00\x00\x00",  # stop Dec axis
+        ]
+        assert not mount.slewing
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_stop_aborts_a_running_goto(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A", slew_polls=100)
+        mount.connect()
+        mount.goto(12.5, 45.5)
+        assert mount.slewing
+        mount.commands.clear()
+        mount.sent.clear()
+        mount.stop()
+        assert mount.commands == [
+            b"M",
+            b"P\x02\x10\x25\x00\x00\x00\x00",
+            b"P\x02\x11\x25\x00\x00\x00\x00",
+        ]
+        assert mount.sent == [
+            b":M#",
+            b":P\x02\x10\x25\x00\x00\x00\x00#",
+            b":P\x02\x11\x25\x00\x00\x00\x00#",
+        ]
+        assert not mount.slewing
+        assert not mount.is_slewing()  # :L# reports 0 afterwards
+
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_stop_aborts_a_manual_nudge(self, firmware):
+        mount = MockMount(firmware=firmware, version="03390A")
+        mount.connect()
+        mount.nudge("W")
+        assert mount.slewing
+        mount.stop()
+        assert not mount.slewing
+
+    def test_nudge_validates_before_sending(self):
+        from synscan_controller.link.codec import ProtocolError
+
+        mount = MockMount(firmware="v4")
+        mount.connect()
+        mount.commands.clear()
+        with pytest.raises(ProtocolError, match="direction"):
+            mount.nudge("X")
+        with pytest.raises(ProtocolError, match="rate"):
+            mount.nudge("N", rate_arcsec_per_sec=0.0)
+        with pytest.raises(ProtocolError, match="rate"):
+            mount.nudge("N", rate_arcsec_per_sec=99999.0)
+        with pytest.raises(ProtocolError, match="seconds"):
+            mount.nudge("N", seconds=0.0, sleep=lambda s: None)
+        with pytest.raises(ProtocolError, match="seconds"):
+            mount.nudge("N", seconds=-1.0, sleep=lambda s: None)
+        with pytest.raises(ProtocolError, match="seconds"):
+            mount.nudge("N", seconds=float("nan"), sleep=lambda s: None)
+        assert mount.commands == []  # nothing was sent
+        assert not mount.slewing

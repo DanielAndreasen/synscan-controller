@@ -252,7 +252,7 @@ def test_help_still_works(capsys):
     assert excinfo.value.code == 0
     out = capsys.readouterr().out
     assert "usage: synscan-controller" in out
-    for cmd in ("connect", "disconnect", "status", "raw", "goto", "align"):
+    for cmd in ("connect", "disconnect", "status", "raw", "goto", "align", "nudge", "stop"):
         assert cmd in out
 
 
@@ -344,3 +344,138 @@ class TestGoto:
         assert "Dec" in captured.err
         assert mount.sent == []
         assert mount.connect_count == 0
+
+
+class TestNudge:
+    def test_nudge_v4_starts_slew_and_reports(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4")
+        rc = cli.main(
+            ["--config", config_path, "nudge", "N"],
+            mount_factory=make_factory(mount),
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Nudging N at 15.041 arcsec/s (v4 protocol)" in out
+        assert "Slewing:   yes" in out
+        # default rate 15.041 arcsec/s -> 60 quarter-arcsec/s = 0x003C, Dec axis, positive
+        assert b":P\x03\x11\x06\x00\x3c\x00\x00#" in mount.sent
+        # no stop sequence: the slew keeps running until 'stop'
+        assert b":M#" not in mount.sent
+        assert mount.slewing
+
+    def test_nudge_v3_same_command_bytes_bare_ack(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v3", version="03390A")
+        rc = cli.main(
+            ["--config", config_path, "nudge", "S", "--rate", "150"],
+            mount_factory=make_factory(mount),
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Nudging S at 150.000 arcsec/s (v3 protocol)" in out
+        i = mount.sent.index(b":P\x03\x11\x07\x02\x58\x00\x00#")
+        assert mount.replies[i] == b"#"  # v3 bare ack (v4 would be '=#')
+        assert mount.slewing
+
+    def test_nudge_with_seconds_holds_then_stops(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4")
+        slept: list[float] = []
+        rc = cli.main(
+            ["--config", config_path, "nudge", "E", "2", "--rate", "150"],
+            mount_factory=make_factory(mount),
+            sleep_fn=slept.append,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert slept == [2.0]  # the CLI held the slew for the requested time
+        assert "Nudging E at 150.000 arcsec/s (v4 protocol) for 2 s" in out
+        assert "Slewing:   no" in out
+        i = mount.sent.index(b":P\x03\x10\x07\x02\x58\x00\x00#")
+        assert mount.sent[i : i + 4] == [
+            b":P\x03\x10\x07\x02\x58\x00\x00#",  # start E slew
+            b":M#",  # abort
+            b":P\x02\x10\x25\x00\x00\x00\x00#",  # stop RA axis
+            b":P\x02\x11\x25\x00\x00\x00\x00#",  # stop Dec axis
+        ]
+        assert not mount.slewing
+
+    def test_nudge_lowercase_direction_accepted(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4")
+        rc = cli.main(
+            ["--config", config_path, "nudge", "w"],
+            mount_factory=make_factory(mount),
+        )
+        assert rc == 0
+        assert capsys.readouterr().out != ""
+        assert b":P\x03\x10\x06\x00\x3c\x00\x00#" in mount.sent  # W = RA axis positive
+
+    @pytest.mark.parametrize("direction", ["X", "up", ""])
+    def test_nudge_rejects_bad_direction_before_connecting(self, config_path, capsys, direction):
+        mount = MockMount(site=SITE, clock=fixed_clock)
+        rc = cli.main(
+            ["--config", config_path, "nudge", direction], mount_factory=make_factory(mount)
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "direction" in captured.err
+        assert captured.out == ""
+        assert mount.sent == []  # not even the connect handshake was sent
+        assert mount.connect_count == 0
+
+    @pytest.mark.parametrize("seconds", ["0", "-1", "nan", "inf"])
+    def test_nudge_rejects_bad_seconds_before_connecting(self, config_path, capsys, seconds):
+        mount = MockMount(site=SITE, clock=fixed_clock)
+        rc = cli.main(
+            ["--config", config_path, "nudge", "N", seconds],
+            mount_factory=make_factory(mount),
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "seconds" in captured.err
+        assert mount.sent == []
+        assert mount.connect_count == 0
+
+    @pytest.mark.parametrize("rate", ["0", "-5", "99999", "nan"])
+    def test_nudge_rejects_bad_rate_before_connecting(self, config_path, capsys, rate):
+        mount = MockMount(site=SITE, clock=fixed_clock)
+        rc = cli.main(
+            ["--config", config_path, "nudge", "N", "--rate", rate],
+            mount_factory=make_factory(mount),
+        )
+        captured = capsys.readouterr()
+        assert rc == 2
+        assert "rate" in captured.err
+        assert mount.sent == []
+        assert mount.connect_count == 0
+
+
+class TestStop:
+    @pytest.mark.parametrize("firmware", ["v3", "v4"])
+    def test_stop_sends_abort_plus_both_axis_stops(self, config_path, capsys, firmware):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware=firmware, version="03390A")
+        rc = cli.main(["--config", config_path, "stop"], mount_factory=make_factory(mount))
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Stopped" in out
+        assert "Slewing:   no" in out
+        i = mount.sent.index(b":M#")
+        assert mount.sent[i : i + 3] == [
+            b":M#",
+            b":P\x02\x10\x25\x00\x00\x00\x00#",
+            b":P\x02\x11\x25\x00\x00\x00\x00#",
+        ]
+        expected_ack = [b"#"] * 3 if firmware == "v3" else [b"=#"] * 3
+        assert mount.replies[i : i + 3] == expected_ack
+
+    def test_stop_aborts_a_running_goto(self, config_path, capsys):
+        mount = MockMount(site=SITE, clock=fixed_clock, firmware="v4", slew_polls=100)
+        factory = make_factory(mount)
+        assert cli.main(["--config", config_path, "connect"], mount_factory=factory) == 0
+        mount.goto(12.5, 45.5)  # start a slew on the session client
+        assert mount.slewing
+        capsys.readouterr()
+        rc = cli.main(["--config", config_path, "stop"], mount_factory=factory)
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Slewing:   no" in out
+        assert not mount.slewing
+        assert b":M#" in mount.sent

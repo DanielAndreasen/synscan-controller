@@ -23,6 +23,14 @@ The mock
   v4 ``:Sr…#`` + ``:Sd…#`` + ``:MS#``) starts a slew (``slewing=True``), and
   arrival is reported by the slewing query (``:L#``) only after
   ``slew_polls`` polls, at which point the position snaps to the target;
+* emulates nudge/stop: the ``:P`` motor passthrough (8-byte body; mode 2 =
+  fixed rate index in byte 4, mode 3 = variable quarter-arcsec/s 16-bit BE
+  in bytes 4..5; rate 0 = stop that axis) starts/stops a *manual* slew on
+  one axis — unlike a goto, a manual nudge never auto-arrives (``:L#``
+  keeps answering "1") until a rate-0 ``:P`` or ``:M`` stops it — and
+  ``:M#`` aborts any slew (goto or nudge).  Every rate>0 ``:P`` is decoded
+  into :attr:`nudges` as ``(direction_letter, mode, rate)``.  Acks follow
+  the firmware framing (bare ``#`` in v3, ``=#`` in v4);
 * records the site/time pushed by ``connect()`` in :attr:`site_state`;
 * is scriptable: ``script={b"GR": "=12:34:56#"}`` overrides a reply — the
   value may be a full raw reply (``=...#`` / ``!...#``), a bare payload
@@ -127,6 +135,14 @@ class MockMount(MountClient):
         self._target_ra = ra_hours
         self._target_dec = dec_deg
         self._slew_remaining = slew_polls if slewing else 0
+        #: Per-axis motion state (keyed by the :P axis byte 0x10/0x11);
+        #: :attr:`slewing` is the aggregate.
+        self._axis_slewing = {codec.AXIS_RA_AZM: slewing, codec.AXIS_DEC_ALT: slewing}
+        #: True while the current slew is a goto (auto-arrives after
+        #: ``slew_polls`` polls); False for a manual nudge (never auto-arrives).
+        self._goto_slew = slewing
+        #: Decoded manual slews from rate>0 :P commands: (direction, mode, rate).
+        self.nudges: list[tuple[str, int, int]] = []
         self.fail_open = fail_open
         #: Raw command bytes sent by the client (``:GR#`` etc.).
         self.sent: list[bytes] = []
@@ -173,20 +189,61 @@ class MockMount(MountClient):
 
     # -- goto / slew emulation ------------------------------------------------
 
+    def _set_axis_slew(self, axis: int, moving: bool) -> None:
+        self._axis_slewing[axis] = moving
+        self.slewing = any(self._axis_slewing.values())
+
+    def _abort_all_motion(self) -> None:
+        """Emulate ``:M#`` (abort): halt every axis, goto or manual nudge."""
+        for axis in self._axis_slewing:
+            self._axis_slewing[axis] = False
+        self.slewing = False
+        self._goto_slew = False
+
     def _start_slew(self, ra_hours: float, dec_deg: float) -> None:
         self._target_ra = ra_hours
         self._target_dec = dec_deg
-        self.slewing = True
+        self._goto_slew = True
         self._slew_remaining = self.slew_polls
+        self._set_axis_slew(codec.AXIS_RA_AZM, True)
+        self._set_axis_slew(codec.AXIS_DEC_ALT, True)
+
+    def _handle_motor_passthrough(self, command: bytes) -> None:
+        """Emulate an 8-byte ``:P`` body: ``P <mode> <axis> <dir> <b4..b7>``.
+
+        Mode 2 = fixed rate (byte 4 = handset rate index, 0 = stop);
+        mode 3 = variable rate (bytes 4..5 = 16-bit BE quarter-arcsec/s).
+        Rate 0 stops that axis; rate > 0 starts a manual slew that never
+        auto-arrives (unlike a goto) and is recorded in :attr:`nudges`.
+        """
+        mode, axis, dir_byte = command[1], command[2], command[3]
+        if mode == 2:
+            rate = command[4]
+        elif mode == 3:
+            rate = (command[4] << 8) | command[5]
+        else:
+            return  # unknown mode: ack but ignore
+        if rate == 0:
+            self._set_axis_slew(axis, False)
+            return
+        self._goto_slew = False  # manual nudge: slews until explicitly stopped
+        self._set_axis_slew(axis, True)
+        direction = codec.decode_passthrough_direction(axis, dir_byte)
+        self.nudges.append((direction.value, mode, rate))
 
     def _poll_slew(self) -> bool:
-        """Answer one slewing query (``:L#``); emulate arrival after
-        ``slew_polls`` polls by snapping the position to the goto target."""
+        """Answer one slewing query (``:L#``); a goto auto-arrives after
+        ``slew_polls`` polls by snapping the position to the target, while a
+        manual nudge keeps answering "1" until stopped."""
         if not self.slewing:
             return False
+        if not self._goto_slew:
+            return True  # manual nudge: no auto-arrive
         if self._slew_remaining > 0:
             self._slew_remaining -= 1
             return True
+        self._axis_slewing[codec.AXIS_RA_AZM] = False
+        self._axis_slewing[codec.AXIS_DEC_ALT] = False
         self.slewing = False
         self.ra_hours, self.dec_deg = self._target_ra, self._target_dec
         return False
@@ -206,6 +263,23 @@ class MockMount(MountClient):
         if self.firmware == "v3":
             return self._reply_v3(command)
         return self._reply_v4(command)
+
+    def _ack(self) -> bytes:
+        """Empty success ack in the firmware's framing: ``#`` (v3) / ``=#`` (v4)."""
+        return _bare("") if self.firmware == "v3" else _ok("")
+
+    def _handle_abort_or_passthrough(self, command: bytes) -> bytes | None:
+        """Handle ``:M#`` (abort) and 8-byte ``:P…#`` (motor passthrough).
+
+        Returns the ack reply, or None if ``command`` is neither.
+        """
+        if command == codec.CMD_ABORT_SLEW:
+            self._abort_all_motion()
+            return self._ack()
+        if command.startswith(codec.CMD_MOTOR_PASSTHROUGH) and len(command) == 8:
+            self._handle_motor_passthrough(command)
+            return self._ack()
+        return None
 
     def _reply_v3(self, command: bytes) -> bytes:
         if command == codec.CMD_VERSION:
@@ -258,6 +332,9 @@ class MockMount(MountClient):
                 "dst": bool(dst),
             }
             return _bare("")
+        handled = self._handle_abort_or_passthrough(command)
+        if handled is not None:
+            return handled
         return _error(0)  # unknown command
 
     def _reply_v4(self, command: bytes) -> bytes:
@@ -312,4 +389,7 @@ class MockMount(MountClient):
         if command.startswith(b"s"):
             self.site_state["time"] = command[1:].decode("ascii")
             return _ok("")
+        handled = self._handle_abort_or_passthrough(command)
+        if handled is not None:
+            return handled
         return _error(0)  # unknown command

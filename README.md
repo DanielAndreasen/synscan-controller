@@ -12,6 +12,11 @@ synscan-controller status       # RA/Dec, tracking state+rate, alignment, slewin
 synscan-controller goto 12.5 45.5  # slew to RA 12.5 h, Dec +45.5 deg (waits for arrival)
 synscan-controller align 2      # 2-star alignment: slews to each bright star (chosen by
                                 # sidereal time), you center it and press Enter, it syncs
+synscan-controller nudge N      # directional slew (N/S/E/W) for centering at ~sidereal
+                                # rate; runs until 'stop' (or a goto/another nudge)
+synscan-controller nudge E 2 --rate 150
+                                # hold an E slew at 150 arcsec/s for 2 s, then auto-stop
+synscan-controller stop         # immediately halt all motion (aborts any slew/goto)
 synscan-controller raw ':GR#'   # raw SynScan command passthrough
 synscan-controller disconnect   # close the link
 ```
