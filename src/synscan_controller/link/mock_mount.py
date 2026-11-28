@@ -31,6 +31,17 @@ The mock
   ``:M#`` aborts any slew (goto or nudge).  Every rate>0 ``:P`` is decoded
   into :attr:`nudges` as ``(direction_letter, mode, rate)``.  Acks follow
   the firmware framing (bare ``#`` in v3, ``=#`` in v4);
+* emulates tracking and parking: ``:T chr(mode)#`` (set tracking mode, both
+  dialects; in v4 distinguished from the ``:T±hh#`` timezone setter by the
+  raw mode byte) updates :attr:`tracking_mode`, and re-enabling tracking
+  (mode > 0) clears the parked flag (INDI UnPark = SetTrackEnabled).  The
+  Az/Alt goto ``:bXXXXXXXX,XXXXXXXX#`` starts a goto slew like ``:r…#``/
+  ``:MS#``; when its target is the park position (Az 0°, Alt 90° =
+  ``b00000000,40000000``, INDI legacy Park()), the mock reports parked once
+  the slew arrives.  In v4, ``:GTxxxxxx#`` sets :attr:`tracking_rate_qas`
+  (``:GT#`` with a payload; the v3 protocol has no rate command and errors).
+  Parked state lives in :attr:`parked` (None = unknown, since no dialect
+  has a parked-state query);
 * records the site/time pushed by ``connect()`` in :attr:`site_state`;
 * is scriptable: ``script={b"GR": "=12:34:56#"}`` overrides a reply — the
   value may be a full raw reply (``=...#`` / ``!...#``), a bare payload
@@ -143,6 +154,10 @@ class MockMount(MountClient):
         self._goto_slew = slewing
         #: Decoded manual slews from rate>0 :P commands: (direction, mode, rate).
         self.nudges: list[tuple[str, int, int]] = []
+        #: Az/Alt target of a running ``:b…#`` goto (None when not slewing
+        #: in Az/Alt), and whether that target is the park position.
+        self._target_azm_alt: tuple[float, float] | None = None
+        self._park_pending = False
         self.fail_open = fail_open
         #: Raw command bytes sent by the client (``:GR#`` etc.).
         self.sent: list[bytes] = []
@@ -208,6 +223,39 @@ class MockMount(MountClient):
         self._set_axis_slew(codec.AXIS_RA_AZM, True)
         self._set_axis_slew(codec.AXIS_DEC_ALT, True)
 
+    def _start_azm_alt_slew(self, azm_deg: float, alt_deg: float) -> None:
+        """Emulate a ``:bXXXXXXXX,XXXXXXXX#`` Az/Alt goto: a goto slew that
+        auto-arrives (RA/Dec position is left unchanged — the mock only
+        models equatorial position); if the target is the park position
+        (Az 0°, Alt 90°), the mock reports parked on arrival."""
+        self._target_azm_alt = (azm_deg, alt_deg)
+        self._park_pending = (azm_deg, alt_deg) == (codec.PARK_AZM_DEG, codec.PARK_ALT_DEG)
+        self._start_slew(self.ra_hours, self.dec_deg)
+
+    def _handle_tracking_or_park(self, command: bytes) -> bytes | None:
+        """Handle ``:T chr(mode)#`` (set tracking mode, both dialects) and
+        the 18-byte ``:bXXXXXXXX,XXXXXXXX#`` Az/Alt goto (used for parking).
+
+        Returns the ack reply, or None if ``command`` is neither.
+        """
+        if (
+            command.startswith(codec.CMD_SET_TRACKING_MODE)
+            and len(command) == 2
+            and command[1] <= 3
+        ):
+            self.tracking_mode = command[1]
+            if command[1] > 0:
+                self._parked = False  # re-enabling tracking unparks (INDI UnPark)
+            return self._ack()
+        if command.startswith(codec.CMD_GOTO_AZM_ALT) and len(command) == 18:
+            try:
+                azm_deg, alt_deg = codec.parse_azm_alt_hex(command[1:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            self._start_azm_alt_slew(azm_deg, alt_deg)
+            return self._ack()
+        return None
+
     def _handle_motor_passthrough(self, command: bytes) -> None:
         """Emulate an 8-byte ``:P`` body: ``P <mode> <axis> <dir> <b4..b7>``.
 
@@ -246,6 +294,11 @@ class MockMount(MountClient):
         self._axis_slewing[codec.AXIS_DEC_ALT] = False
         self.slewing = False
         self.ra_hours, self.dec_deg = self._target_ra, self._target_dec
+        self._target_azm_alt = None
+        if self._park_pending:
+            # arrived at the park position (Az 0°, Alt 90°): parked
+            self._parked = True
+            self._park_pending = False
         return False
 
     def _record_sync(self, ra_hours: float, dec_deg: float) -> None:
@@ -284,6 +337,9 @@ class MockMount(MountClient):
     def _reply_v3(self, command: bytes) -> bytes:
         if command == codec.CMD_VERSION:
             return _bare(self.version)
+        handled = self._handle_tracking_or_park(command)
+        if handled is not None:
+            return handled
         if command == codec.V3_CMD_RA_DEC:
             return _bare(codec.format_ra_dec_hex(self.ra_hours, self.dec_deg))
         if command == codec.V3_CMD_RA_DEC_PRECISE:
@@ -340,6 +396,18 @@ class MockMount(MountClient):
     def _reply_v4(self, command: bytes) -> bytes:
         if command == codec.CMD_VERSION:
             return _ok(self.version)
+        if command.startswith(codec.V4_CMD_TRACKING_RATE) and len(command) == 8:
+            # :GTxxxxxx# — set the tracking rate (6-hex quarter-arcsec/s);
+            # the bare :GT# query is handled below.  v3 has no rate command.
+            try:
+                self.tracking_rate_qas = codec.parse_tracking_rate(command[2:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            return _ok("")
+        # :T chr(mode)# (tracking) must be checked before the :T±hh# timezone setter
+        handled = self._handle_tracking_or_park(command)
+        if handled is not None:
+            return handled
         if command.startswith(codec.V4_CMD_SET_TARGET_RA) and len(command) > 2:
             # :SrHH:MM:SS# — stage the goto target RA
             try:

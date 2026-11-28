@@ -15,6 +15,13 @@ Commands::
                                     # --rate sets the speed in arcsec/s
     synscan-controller stop         # immediately halt all motion (aborts any
                                     # slew/goto)
+    synscan-controller track on|off # enable/disable tracking (:T chr(mode)#)
+    synscan-controller track rate sidereal|lunar|solar
+                                    # set a named tracking rate (v4 only: :GTxxxxxx#;
+                                    # the v3 protocol has no tracking-rate command)
+    synscan-controller park         # stop tracking + slew to home (Az 0, Alt 90),
+                                    # wait for arrival (INDI legacy Park vector)
+    synscan-controller unpark       # re-enable tracking at the current mode
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
@@ -36,6 +43,7 @@ from .config import Config, ConfigError, load_config
 from .link import (
     LinkError,
     MountClient,
+    MountStatus,
     ProtocolError,
     build_client,
     codec,
@@ -78,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("connect", help="open the link and push site/time to the mount")
     sub.add_parser("disconnect", help="close the link to the mount")
     sub.add_parser(
-        "status", help="show RA/Dec, tracking state+rate, alignment, slewing"
+        "status", help="show RA/Dec, tracking state+rate, parked state, alignment, slewing"
     )
     raw = sub.add_parser("raw", help="send a raw SynScan command, e.g. raw ':GR#'")
     raw.add_argument("command", help="raw command, with or without ':'/'#' delimiters")
@@ -121,6 +129,28 @@ def build_parser() -> argparse.ArgumentParser:
         "~1x sidereal; protocol max 16383.75)",
     )
     sub.add_parser("stop", help="immediately halt all motion (aborts any in-progress slew/goto)")
+    track = sub.add_parser(
+        "track",
+        help="tracking control: 'on'/'off', or set a named rate "
+        "('track rate sidereal|lunar|solar'; v4 only)",
+    )
+    track_sub = track.add_subparsers(dest="track_cmd", required=True)
+    track_sub.add_parser(
+        "on", help="enable tracking (re-asserts the current mode; equatorial if off)"
+    )
+    track_sub.add_parser("off", help="disable tracking (:T chr(0)#)")
+    track_rate = track_sub.add_parser(
+        "rate", help="set a named tracking rate (v4 only: :GTxxxxxx#)"
+    )
+    track_rate.add_argument("rate", help="tracking rate: sidereal, lunar or solar")
+    sub.add_parser(
+        "park",
+        help="park the mount: stop tracking and slew to the home position "
+        "(Az 0, Alt 90), waiting for arrival",
+    )
+    sub.add_parser(
+        "unpark", help="unpark: re-enable tracking at the current mode (equatorial if off)"
+    )
     return parser
 
 
@@ -186,24 +216,45 @@ def _cmd_disconnect() -> int:
     return 1
 
 
+def _tracking_line(status: MountStatus) -> str:
+    """The ``Tracking:  …`` status line (mode + rate) for a MountStatus."""
+    if status.tracking_rate_qas is None:
+        rate = "n/a (v3 protocol has no tracking-rate query)"
+    else:
+        rate = (
+            f"{status.tracking_rate_arcsec_per_sec:.3f} arcsec/s "
+            f"({status.tracking_rate_qas} quarter-arcsec/s)"
+        )
+    return f"Tracking:  {status.tracking_mode_name} (mode {status.tracking_mode}), {rate}"
+
+
+def _parked_line(status: MountStatus) -> str:
+    """The ``Parked:    …`` status line.
+
+    Neither the v3 nor the v4 protocol has a parked-state query, so the
+    state is tracked client-side; report that clearly (None = unknown).
+    """
+    if status.parked is None:
+        return (
+            "Parked:    unknown (no parked-state query in the v3/v4 protocol; "
+            "not parked/unparked this session)"
+        )
+    state = "yes" if status.parked else "no"
+    return f"Parked:    {state} (client-tracked; no parked-state query in the v3/v4 protocol)"
+
+
 def _cmd_status(config: Config, factory: MountFactory) -> int:
     client, owned = _ensure_client(config, factory)
     try:
         status = client.get_status()
         ra = codec.format_hms(status.ra_hours)
         dec = codec.format_dms(status.dec_deg)
-        if status.tracking_rate_qas is None:
-            rate = "n/a (v3 protocol has no tracking-rate query)"
-        else:
-            rate = (
-                f"{status.tracking_rate_arcsec_per_sec:.3f} arcsec/s "
-                f"({status.tracking_rate_qas} quarter-arcsec/s)"
-            )
         print(f"Link:      {client.link_description()}")
         print(f"Protocol:  {client.dialect_name}")
         print(f"RA:        {ra} ({status.ra_hours:.4f} h)")
         print(f"Dec:       {dec} ({status.dec_deg:.4f} deg)")
-        print(f"Tracking:  {status.tracking_mode_name} (mode {status.tracking_mode}), {rate}")
+        print(_tracking_line(status))
+        print(_parked_line(status))
         alignment = (
             f"{status.alignment_stars}-star aligned"
             if status.aligned
@@ -428,6 +479,80 @@ def _cmd_stop(config: Config, factory: MountFactory) -> int:
             client.disconnect()
 
 
+def _cmd_track(
+    config: Config,
+    factory: MountFactory,
+    action: str,
+    rate_name: str | None,
+) -> int:
+    # Validate the rate name BEFORE connecting: bad args must not send anything.
+    if action == "rate":
+        try:
+            codec.tracking_rate_qas(rate_name or "")
+        except ProtocolError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+    client, owned = _ensure_client(config, factory)
+    try:
+        if action == "on":
+            mode = client.track_on()  # :t# query, then :T chr(mode)#
+            print(f"Tracking on: mode {mode}.")
+        elif action == "off":
+            client.track_off()  # :T chr(0)#
+            print("Tracking off.")
+        else:
+            try:
+                qas = client.set_tracking_rate(rate_name or "")
+            except ProtocolError as e:
+                # e.g. v3 firmware: the protocol has no tracking-rate command
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            name = (rate_name or "").strip().lower()
+            arcsec = codec.TRACKING_RATES_ARCSEC_PER_SEC[name]
+            print(
+                f"Tracking rate set: {name} = {arcsec} arcsec/s -> "
+                f"{qas} quarter-arcsec/s ({qas / 4:.3f} arcsec/s on the wire)."
+            )
+        print(_tracking_line(client.get_status()))
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
+def _cmd_park(
+    config: Config,
+    factory: MountFactory,
+    *,
+    poll_interval: float,
+    timeout: float,
+) -> int:
+    client, owned = _ensure_client(config, factory)
+    try:
+        # :T chr(0)# + :b00000000,40000000# (INDI legacy Park vector), then
+        # wait for arrival; parked state is client-tracked (no query exists)
+        status = client.park(poll_interval=poll_interval, timeout=timeout)
+        print("Parking: stopped tracking and slewed to home (Az 0 deg, Alt 90 deg); arrived.")
+        print(_parked_line(status))
+        print(_tracking_line(status))
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
+def _cmd_unpark(config: Config, factory: MountFactory) -> int:
+    client, owned = _ensure_client(config, factory)
+    try:
+        mode = client.unpark()  # :t# query, then :T chr(mode)#
+        print(f"Unparked: tracking re-enabled (mode {mode}).")
+        print(_tracking_line(client.get_status()))
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -483,6 +608,14 @@ def main(
             )
         if args.cmd == "stop":
             return _cmd_stop(cfg, factory)
+        if args.cmd == "track":
+            return _cmd_track(cfg, factory, args.track_cmd, getattr(args, "rate", None))
+        if args.cmd == "park":
+            return _cmd_park(
+                cfg, factory, poll_interval=slew_poll_interval, timeout=slew_timeout
+            )
+        if args.cmd == "unpark":
+            return _cmd_unpark(cfg, factory)
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
         return 1

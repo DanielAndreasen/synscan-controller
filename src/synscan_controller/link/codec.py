@@ -32,6 +32,15 @@ or variable quarter-arcsec/s rate) and ``:M#`` (Cancel GOTO / abort),
 plus rate-0 ``:P`` per axis to stop manual slews — see
 :func:`cmd_slew_variable`, :func:`cmd_slew_fixed`, :func:`cmd_stop_axis`.
 
+Tracking and parking: set tracking mode is ``:T chr(mode)#`` in both
+dialects (SSAP-F-160414V1-EN; INDI synscandriver.cpp drives v4 mounts the
+same way) — see :func:`cmd_set_tracking_mode`.  The v4 dialect additionally
+has a tracking-rate query ``:GT#`` (6-hex quarter-arcsec/s) and a set
+``:GTxxxxxx#`` (assumption, see :func:`cmd_set_tracking_rate_v4`); the v3
+protocol has no tracking-rate command.  Neither dialect has a park command,
+so ``park`` follows INDI synscandriverlegacy.cpp Park(): ``:T chr(0)#`` +
+``:b00000000,40000000#`` (Az/Alt home goto) — see :meth:`ProtocolDialect.park`.
+
 Angle conventions — v4 ASCII: RA ``HH:MM:SS``, Dec ``sDD*MM'SS``, site
 longitude ``W±ddd*mm`` (east positive), latitude ``S±dd*mm``.  v3 binary
 ``:W``: ``W`` + latD latM latS N/S(0=N,1=S) lonD lonM lonS E/W(**0=E**,1=W)
@@ -279,6 +288,27 @@ def parse_tracking_rate(text: str) -> int:
     if not _HEX6_RE.match(text):
         raise ProtocolError(f"bad tracking rate: {text!r}")
     return int(text, 16)
+
+
+def format_tracking_rate(qas: int) -> str:
+    """Format a tracking rate in quarter-arcsec/s as 6 hex digits."""
+    return f"{validate_tracking_rate_qas(qas):06X}"
+
+
+def parse_azm_alt_hex(payload: str) -> tuple[float, float]:
+    """Parse a ``:b#``/``:z#`` payload ``XXXXXXXX,XXXXXXXX`` → (azm_deg, alt_deg).
+
+    Both are 32-bit hex fractions of a revolution (~0.08″ per unit);
+    alt > 180° wraps to negative.
+    """
+    m = _HEX_PAIR_RE.match(payload)
+    if not m or len(m.group(1)) != 8 or len(m.group(2)) != 8:
+        raise ProtocolError(f"bad Az/Alt reply: {payload!r}")
+    azm_deg = int(m.group(1), 16) / 2**32 * 360
+    alt_deg = int(m.group(2), 16) / 2**32 * 360
+    if alt_deg > 180:
+        alt_deg -= 360
+    return azm_deg, alt_deg
 
 
 def format_version(payload: str) -> str:
@@ -666,6 +696,95 @@ def cmd_stop_axis(axis: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
+# Tracking mode / tracking rate / park commands
+# ---------------------------------------------------------------------------
+
+#: ``:T chr(mode)#`` — Set Tracking Mode (SSAP-F-160414V1-EN "Tracking
+#: Commands": ``"T" & chr(mode)``, ack ``#``).  INDI synscandriver.cpp
+#: SetTrackMode/SetTrackEnabled send the same raw byte to WiFi-attached v4
+#: mounts (ack ``=#``); in v4 the raw mode byte 0..3 is distinguishable from
+#: the ``:T±hh#`` timezone setter, whose second byte is a sign.
+CMD_SET_TRACKING_MODE = b"T"
+
+#: Tracking modes of the ``:t#``/``:T`` commands (SSAP-F-160414V1-EN):
+#: 0 = off, 1 = Alt/Az, 2 = Equatorial, 3 = PEC.
+TRACKING_MODE_OFF = 0
+
+#: Named tracking rates in arcsec/s (the handset rates; issue #7).
+#: The wire unit is quarter-arcsec/s (``rate * 4``, per SSAP-F-160414V1-EN),
+#: so sidereal (15.041) and solar (15.000) both quantize to 60 = 0x00003C,
+#: while lunar (14.685) quantizes to 59 = 0x00003B.
+TRACKING_RATES_ARCSEC_PER_SEC = {"sidereal": 15.041, "lunar": 14.685, "solar": 15.0}
+
+#: ``:bXXXXXXXX,XXXXXXXX#`` — GOTO Az/Alt, 32-bit hex fractions of a
+#: revolution (INDI synscandriver.cpp GotoAzAlt: ``b%08X,%08X``).
+CMD_GOTO_AZM_ALT = b"b"
+
+#: Park position: Az 0° (north), Alt 90° (pole) — exactly the
+#: ``b00000000,40000000`` vector INDI synscandriverlegacy.cpp Park() sends.
+PARK_AZM_DEG = 0.0
+PARK_ALT_DEG = 90.0
+
+
+def cmd_set_tracking_mode(mode: int) -> bytes:
+    """Set-tracking-mode body ``T chr(mode)`` (mode 0..3, see
+    SSAP-F-160414V1-EN "Tracking Commands"; INDI synscandriver.cpp
+    SetTrackMode sends the same raw byte to v4 mounts too)."""
+    if not isinstance(mode, int) or isinstance(mode, bool) or not 0 <= mode <= 3:
+        raise ProtocolError(f"tracking mode must be an int 0..3, got {mode!r}")
+    return CMD_SET_TRACKING_MODE + bytes([mode])
+
+
+def validate_tracking_rate_qas(qas: int) -> int:
+    """Validate a tracking rate in quarter-arcsec/s (16-bit field)."""
+    if not isinstance(qas, int) or isinstance(qas, bool) or not 1 <= qas <= 0xFFFF:
+        raise ProtocolError(
+            f"tracking rate must be an int 1..65535 quarter-arcsec/s, got {qas!r}"
+        )
+    return qas
+
+
+def tracking_rate_qas(name: str) -> int:
+    """Named tracking rate (``sidereal``/``lunar``/``solar``) → quarter-arcsec/s."""
+    key = name.strip().lower() if isinstance(name, str) else ""
+    if key not in TRACKING_RATES_ARCSEC_PER_SEC:
+        names = ", ".join(sorted(TRACKING_RATES_ARCSEC_PER_SEC))
+        raise ProtocolError(f"unknown tracking rate {name!r}: use one of {names}")
+    return validate_tracking_rate_qas(round(TRACKING_RATES_ARCSEC_PER_SEC[key] * 4))
+
+
+def cmd_set_tracking_rate_v4(qas: int) -> bytes:
+    """v4 ASCII set-tracking-rate body ``GTxxxxxx`` (6-hex quarter-arcsec/s).
+
+    ASSUMPTION (see docs/wiki/decisions.md): no official source pins a v4
+    *set* letter for the tracking rate — SSAP-F-160414V1-EN (v3) has no
+    tracking-rate command at all and INDI implements only the ``:GT#``
+    query.  We extend the ``GT`` query verb with a 6-hex payload, following
+    the v3 get/set letter-sharing pattern (``:t#`` query / ``:T…#`` set);
+    the mount acks ``=#``.
+    """
+    return V4_CMD_TRACKING_RATE + format_tracking_rate(qas).encode("ascii")
+
+
+def cmd_goto_azm_alt(azm_deg: float, alt_deg: float) -> bytes:
+    """Az/Alt goto body ``bXXXXXXXX,XXXXXXXX#`` (32-bit hex fractions of a
+    revolution) — INDI synscandriver.cpp GotoAzAlt: ``b%08X,%08X``."""
+    if not isinstance(azm_deg, (int, float)) or not 0 <= azm_deg <= 360:
+        raise ProtocolError(f"azimuth out of range 0..360 deg: {azm_deg!r}")
+    if not isinstance(alt_deg, (int, float)) or not -90 <= alt_deg <= 90:
+        raise ProtocolError(f"altitude out of range -90..+90 deg: {alt_deg!r}")
+    azm = round(azm_deg / 360 * 2**32) % 2**32
+    alt = round(alt_deg / 360 * 2**32) % 2**32
+    return CMD_GOTO_AZM_ALT + f"{azm:08X},{alt:08X}".encode("ascii")
+
+
+def cmd_park_position() -> bytes:
+    """Goto the park/home position (Az 0°, Alt 90°): ``b00000000,40000000``,
+    the exact vector INDI synscandriverlegacy.cpp Park() sends."""
+    return cmd_goto_azm_alt(PARK_AZM_DEG, PARK_ALT_DEG)
+
+
+# ---------------------------------------------------------------------------
 # Dialect objects: command set + reply interpretation per dialect
 # ---------------------------------------------------------------------------
 
@@ -767,6 +886,46 @@ class ProtocolDialect(ABC):
         send(cmd_stop_axis(AXIS_RA_AZM))
         send(cmd_stop_axis(AXIS_DEC_ALT))
 
+    def set_tracking_mode(self, send: Send, mode: int) -> None:
+        """Set the tracking mode in BOTH dialects: ``:T chr(mode)#``.
+
+        SSAP-F-160414V1-EN "Tracking Commands" (``"T" & chr(mode)``, bare
+        ``#`` ack); INDI synscandriver.cpp SetTrackMode/SetTrackEnabled send
+        the same raw byte to WiFi-attached v4 mounts (ack ``=#``) — in v4
+        the raw mode byte 0..3 is distinguishable from the ``:T±hh#``
+        timezone setter by its non-sign second byte.
+        """
+        send(cmd_set_tracking_mode(mode))
+
+    def set_tracking_rate(self, send: Send, qas: int) -> None:
+        """Set the tracking rate (quarter-arcsec/s).  Only v4 has a rate
+        command — the v3 protocol has no tracking-rate set (only ``:t#`` /
+        ``:T…#``), so the base (v3) implementation raises and sends nothing.
+        """
+        raise ProtocolError(
+            "the v3 protocol has no tracking-rate command "
+            "(SSAP-F-160414V1-EN defines only :t#/:T…#; :GT# is a v4-only query)"
+        )
+
+    def park(self, send: Send) -> None:
+        """Park the mount: stop tracking, then slew to the home position.
+
+        Neither dialect has a dedicated park command (SSAP-F-160414V1-EN
+        has none — ``:p#`` is the pier-side query), so we follow INDI
+        synscandriverlegacy.cpp Park(): ``:T chr(0)#`` then
+        ``:b00000000,40000000#`` (Az 0°, Alt 90°).  The same
+        ``b%08X,%08X`` Az/Alt goto is what INDI synscandriver.cpp
+        GotoAzAlt() uses on v4 WiFi mounts, so these bytes work in both
+        dialects (ack ``#`` v3 / ``=#`` v4).
+        """
+        send(cmd_set_tracking_mode(TRACKING_MODE_OFF))
+        send(cmd_park_position())
+
+    def unpark(self, send: Send, mode: int) -> None:
+        """Unpark: re-enable tracking at ``mode`` (INDI UnPark() =
+        SetTrackMode + SetTrackEnabled → ``:T chr(mode)#``)."""
+        send(cmd_set_tracking_mode(mode))
+
 
 class V3Dialect(ProtocolDialect):
     """v3 hex dialect (SSAP-F-160414V1-EN): bare replies, hex angles,
@@ -829,6 +988,12 @@ class V4Dialect(ProtocolDialect):
 
     def read_tracking_rate(self, send: Send) -> int | None:
         return parse_tracking_rate(send(V4_CMD_TRACKING_RATE))
+
+    def set_tracking_rate(self, send: Send, qas: int) -> None:
+        # v4 only: :GTxxxxxx# (6-hex quarter-arcsec/s), ack '=#'
+        # — the set letter is a documented assumption, see
+        # :func:`cmd_set_tracking_rate_v4` and docs/wiki/decisions.md.
+        send(cmd_set_tracking_rate_v4(qas))
 
     def read_alignment_stars(self, send: Send) -> int:
         return int(send(V4_CMD_ALIGNMENT))

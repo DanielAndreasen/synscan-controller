@@ -21,7 +21,7 @@ import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from ..config import Config, SiteConfig
@@ -36,6 +36,10 @@ TRACKING_MODES = {0: "off", 1: "alt-az", 2: "equatorial", 3: "PEC"}
 #: Default nudge (directional slew) rate: ~1x sidereal, gentle for centering.
 DEFAULT_NUDGE_RATE_ARCSEC_PER_SEC = 15.041
 
+#: Tracking mode used by ``track on``/``unpark`` when the mount reports
+#: mode 0 (off): equatorial (2).
+DEFAULT_TRACKING_MODE = 2
+
 
 @dataclass(frozen=True)
 class MountStatus:
@@ -47,6 +51,9 @@ class MountStatus:
     tracking_rate_qas: int | None  # quarter-arcseconds per second; None in v3 (no such query)
     alignment_stars: int  # 0 = not aligned, else 1..3 star alignment (v3: 0/1)
     slewing: bool
+    #: Parked state as tracked by this client; None = unknown (neither the
+    #: v3 nor the v4 protocol has a parked-state query).
+    parked: bool | None = None
 
     @property
     def tracking_mode_name(self) -> str:
@@ -81,6 +88,9 @@ class MountClient(ABC):
         self.protocol = protocol
         self.dialect: ProtocolDialect | None = None
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        #: Parked state tracked client-side (no parked query exists in either
+        #: protocol dialect); None = unknown (not parked/unparked this session).
+        self._parked: bool | None = None
 
     def now(self) -> datetime:
         """Current time from the (injectable) clock."""
@@ -90,6 +100,12 @@ class MountClient(ABC):
     def dialect_name(self) -> str:
         """``"v3"``/``"v4"`` once connected, else ``"unknown"``."""
         return self.dialect.name.value if self.dialect is not None else "unknown"
+
+    @property
+    def parked(self) -> bool | None:
+        """Parked state as tracked by this client (None = unknown: neither
+        the v3 nor the v4 protocol has a parked-state query)."""
+        return self._parked
 
     @property
     @abstractmethod
@@ -195,6 +211,7 @@ class MountClient(ABC):
             tracking_rate_qas=self.get_tracking_rate_qas(),
             alignment_stars=self.get_alignment_stars(),
             slewing=self.is_slewing(),
+            parked=self._parked,
         )
 
     # -- goto (slew to equatorial coordinates) -------------------------------
@@ -270,6 +287,69 @@ class MountClient(ABC):
         rate-0 ``:P`` on each motor axis (both dialects, same bytes).
         """
         self._d().stop_motion(self.send)
+
+    # -- tracking on/off + rates ---------------------------------------------
+
+    def set_tracking_mode(self, mode: int) -> None:
+        """Set the tracking mode (0=off, 1=alt-az, 2=equatorial, 3=PEC).
+
+        Sends ``:T chr(mode)#`` in both dialects (SSAP-F-160414V1-EN; INDI
+        synscandriver.cpp drives v4 mounts the same way).  The mode is
+        validated *before* anything is sent.
+        """
+        self._d().set_tracking_mode(self.send, mode)
+
+    def _tracking_mode_or_default(self) -> int:
+        """Current tracking mode; :data:`DEFAULT_TRACKING_MODE` if off."""
+        mode = self.get_tracking_mode()
+        return mode if mode != codec.TRACKING_MODE_OFF else DEFAULT_TRACKING_MODE
+
+    def track_on(self) -> int:
+        """Enable tracking: re-assert the current mode (equatorial if the
+        mount reports tracking off).  Returns the mode enabled."""
+        mode = self._tracking_mode_or_default()
+        self.set_tracking_mode(mode)
+        return mode
+
+    def track_off(self) -> None:
+        """Disable tracking (``:T chr(0)#`` in both dialects)."""
+        self.set_tracking_mode(codec.TRACKING_MODE_OFF)
+
+    def set_tracking_rate(self, name: str) -> int:
+        """Set a named tracking rate (``sidereal``/``lunar``/``solar``).
+
+        Returns the rate in quarter-arcsec/s.  The name is validated before
+        anything is sent; on the v3 protocol (which has no tracking-rate
+        command at all) this raises :class:`~.codec.ProtocolError` and sends
+        nothing.  On v4 it sends ``:GTxxxxxx#``.
+        """
+        qas = codec.tracking_rate_qas(name)
+        self._d().set_tracking_rate(self.send, qas)
+        return qas
+
+    # -- park / unpark ---------------------------------------------------------
+
+    def park(self, *, poll_interval: float = 1.0, timeout: float = 300.0) -> MountStatus:
+        """Park the mount: stop tracking, slew to the home position
+        (Az 0°, Alt 90° — ``:T chr(0)#`` + ``:b00000000,40000000#``, INDI
+        synscandriverlegacy.cpp Park()), and wait for arrival.
+
+        Neither dialect has a park command or a parked-state query, so the
+        parked flag is tracked client-side (:attr:`parked`) once the slew
+        has arrived.  Returns the final :class:`MountStatus`.
+        """
+        self._d().park(self.send)
+        status = self.wait_for_arrival(poll_interval=poll_interval, timeout=timeout)
+        self._parked = True
+        return replace(status, parked=True)
+
+    def unpark(self) -> int:
+        """Unpark: re-enable tracking at the current mode (equatorial if
+        off) — ``:T chr(mode)#``, like INDI UnPark().  Returns the mode."""
+        mode = self._tracking_mode_or_default()
+        self._d().unpark(self.send, mode)
+        self._parked = False
+        return mode
 
     def wait_for_arrival(
         self, *, poll_interval: float = 1.0, timeout: float = 300.0
