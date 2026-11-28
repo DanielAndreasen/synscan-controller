@@ -121,6 +121,28 @@ class MountClient(ABC):
     def _transact(self, wire: bytes) -> bytes:
         """Send framed command bytes, return the raw ``'#'``-terminated reply."""
 
+    @abstractmethod
+    def _send_only(self, wire: bytes) -> None:
+        """Send framed command bytes without reading a reply."""
+
+    @abstractmethod
+    def _drain_ack(self, timeout: float) -> bytes:
+        """Read one reply with a short timeout (to consume an optional ack)."""
+
+    def send_quiet(self, command: bytes | str, *, ack_timeout: float = 0.25) -> None:
+        """Send a command body (without ``:``/``#``) fire-and-forget.
+
+        Some firmware applies v3 ``:W``/``:H`` without sending an ack (seen
+        live on an EQ3 SynScan behind the WiFi adapter).  The ack is drained
+        with a short-timeout read when present and the timeout swallowed
+        otherwise, so the reply stream stays in sync either way.
+        """
+        self._send_only(codec.encode_command(command))
+        try:
+            self._drain_ack(ack_timeout)
+        except LinkTimeout:
+            pass  # no ack: the command was applied silently
+
     def connect(self) -> None:
         """Open the link, detect the protocol dialect, push site + time.
 
@@ -380,6 +402,7 @@ class MountClient(ABC):
             latitude=site.latitude,
             local=local,
             utc_offset=local.utcoffset() or timedelta(0),
+            send_quiet=self.send_quiet,
         )
 
 
@@ -412,6 +435,16 @@ class SynScanClient(MountClient):
             raise NotConnectedError("not connected to a mount (run connect first)")
         self._transport.sendall(wire)
         return self._transport.read_reply()
+
+    def _send_only(self, wire: bytes) -> None:
+        if not self.is_connected:
+            raise NotConnectedError("not connected to a mount (run connect first)")
+        self._transport.sendall(wire)
+
+    def _drain_ack(self, timeout: float) -> bytes:
+        if not self.is_connected:
+            raise NotConnectedError("not connected to a mount (run connect first)")
+        return self._transport.read_reply(timeout)
 
     def link_description(self) -> str:
         return f"{self._transport.label}://{self._transport.describe()}"

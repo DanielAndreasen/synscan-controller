@@ -312,11 +312,22 @@ def parse_azm_alt_hex(payload: str) -> tuple[float, float]:
 
 
 def format_version(payload: str) -> str:
-    """Format a 6-hex-digit version payload as ``major.minor.patch``."""
-    if not _HEX6_RE.match(payload):
-        raise ProtocolError(f"bad version reply: {payload!r}")
-    parts = (int(payload[i : i + 2], 16) for i in (0, 2, 4))
-    return ".".join(str(p) for p in parts)
+    """Format a version payload as ``major.minor.patch``.
+
+    v3 mounts answer ``:V#`` with 6 ASCII hex digits (e.g. ``042507`` →
+    ``4.37.7``); older firmware seen live on an EQ3 SynScan behind the
+    WiFi adapter answers with 3 raw binary bytes instead
+    (``\\x02\\x06\\n`` → ``2.6.10``).  A 3-byte payload counts as binary
+    only when it contains a non-printable byte, so ASCII junk like
+    ``XYZ`` is still rejected.
+    """
+    if _HEX6_RE.match(payload):
+        parts = (int(payload[i : i + 2], 16) for i in (0, 2, 4))
+        return ".".join(str(p) for p in parts)
+    raw = payload.encode("latin-1")
+    if len(raw) == 3 and any(not 0x20 <= b <= 0x7E for b in raw):
+        return ".".join(str(b) for b in raw)
+    raise ProtocolError(f"bad version reply: {payload!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +802,9 @@ def cmd_park_position() -> bytes:
 #: send a command body (bytes, no delimiters), get back the ok payload str.
 Send = Callable[[bytes], str]
 
+#: send a command body (bytes, no delimiters) without waiting for a reply.
+SendQuiet = Callable[[bytes], None]
+
 CMD_VERSION = b"V"  # version query, both dialects
 
 V3_CMD_RA_DEC = b"E"
@@ -859,6 +873,7 @@ class ProtocolDialect(ABC):
         latitude: float,
         local: datetime,
         utc_offset: timedelta,
+        send_quiet: SendQuiet,
     ) -> None: ...
 
     def start_slew(
@@ -967,9 +982,14 @@ class V3Dialect(ProtocolDialect):
         latitude: float,
         local: datetime,
         utc_offset: timedelta,
+        send_quiet: SendQuiet,
     ) -> None:
-        send(cmd_set_location_v3(latitude, longitude))
-        send(cmd_set_time_v3(local, utc_offset))
+        # Older v3 firmware (seen live on an EQ3 SynScan behind the WiFi
+        # adapter) applies :W/:H but never sends an ack for them, so send
+        # them fire-and-forget; send_quiet drains the ack on firmware that
+        # does send one.
+        send_quiet(cmd_set_location_v3(latitude, longitude))
+        send_quiet(cmd_set_time_v3(local, utc_offset))
 
 
 class V4Dialect(ProtocolDialect):
@@ -1024,6 +1044,7 @@ class V4Dialect(ProtocolDialect):
         latitude: float,
         local: datetime,
         utc_offset: timedelta,
+        send_quiet: SendQuiet,
     ) -> None:
         send(cmd_set_longitude_v4(longitude))
         send(cmd_set_latitude_v4(latitude))

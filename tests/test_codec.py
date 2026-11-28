@@ -398,22 +398,26 @@ class TestDialectObjects:
         local = datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)
         d.push_site_and_time(
             self._recording_send(sent), longitude=12.5683, latitude=55.6761,
-            local=local, utc_offset=timedelta(hours=2),
+            local=local, utc_offset=timedelta(hours=2), send_quiet=lambda b: None,
         )
         assert sent == [b"W+012*34", b"S+55*41", b"T+02", b"h07/15/25", b"s12*00*00"]
 
     def test_push_site_and_time_v3(self):
         d = codec.get_dialect("v3")
         sent: list[bytes] = []
+        quiet: list[bytes] = []
         local = datetime(2025, 7, 15, 12, 0, 0, tzinfo=UTC)
         d.push_site_and_time(
             self._recording_send(sent), longitude=12.5683, latitude=55.6761,
-            local=local, utc_offset=timedelta(hours=2),
+            local=local, utc_offset=timedelta(hours=2), send_quiet=quiet.append,
         )
-        assert sent == [
+        # :W/:H go out fire-and-forget (older v3 firmware never acks them);
+        # no blocking send happens at all
+        assert quiet == [
             bytes([ord("W"), 55, 40, 34, 0, 12, 34, 6, 0]),
             bytes([ord("H"), 12, 0, 0, 7, 15, 25, 2, 0]),
         ]
+        assert sent == []
 
     def test_dialect_parse_reply(self):
         assert codec.get_dialect("v4").parse_reply(b"=1#").payload == "1"
@@ -425,6 +429,11 @@ class TestVersionAndRate:
         assert codec.format_version("042507") == "4.37.7"
         assert codec.format_version("03390A") == "3.57.10"
         assert codec.format_version("040700") == "4.7.0"
+
+    def test_format_version_binary_bytes(self):
+        # older v3 firmware answers :V# with 3 raw binary bytes (seen live
+        # on an EQ3 SynScan behind the WiFi adapter)
+        assert codec.format_version("\x02\x06\n") == "2.6.10"
 
     def test_format_version_rejects_bad(self):
         with pytest.raises(ProtocolError):

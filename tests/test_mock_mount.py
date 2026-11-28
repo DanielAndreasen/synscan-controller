@@ -100,8 +100,10 @@ class TestV3Firmware:
         mount.connect()
         assert mount.sent[1] == b":" + CPH_LOCATION + b"#"
         assert mount.sent[2] == b":" + CPH_TIME + b"#"
-        assert mount.replies[1] == b"#"  # bare ack
-        assert mount.replies[2] == b"#"
+        # applied silently, no ack (like the live old v3 firmware behind
+        # the WiFi adapter)
+        assert mount.replies[1] is None
+        assert mount.replies[2] is None
         assert mount.site_state["location_bytes"] == CPH_LOCATION[1:]
         assert mount.site_state["latitude"] == (55, 40, 34, "N")
         # longitude sign pinned: Copenhagen is EAST -> E/W flag byte 0

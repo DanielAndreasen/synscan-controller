@@ -65,7 +65,7 @@ from ..config import SiteConfig
 from . import codec
 from .client import MountClient
 from .codec import Dialect
-from .errors import LinkError, NotConnectedError
+from .errors import LinkError, LinkTimeout, NotConnectedError
 
 ScriptValue = str | bytes | Callable[[bytes], str]
 
@@ -165,8 +165,10 @@ class MockMount(MountClient):
         self.commands: list[bytes] = []
         #: (ra_hours, dec_deg) of every sync command received.
         self.syncs: list[tuple[float, float]] = []
-        #: Raw reply bytes the mock produced.
-        self.replies: list[bytes] = []
+        #: Raw reply bytes the mock produced (``None`` for fire-and-forget
+        #: commands that were applied silently, keeping the list aligned
+        #: with :attr:`sent`/:attr:`commands`).
+        self.replies: list[bytes | None] = []
         self.connect_count = 0
         #: Site/time values pushed via the dialect's set commands.
         self.site_state: dict[str, Any] = {}
@@ -198,6 +200,20 @@ class MockMount(MountClient):
         raw = self._reply_for(body)
         self.replies.append(raw)
         return raw
+
+    def _send_only(self, wire: bytes) -> None:
+        if not self._connected:
+            raise NotConnectedError("mock mount is not connected")
+        self.sent.append(wire)
+        body = wire[1:-1] if wire.startswith(b":") and wire.endswith(b"#") else wire
+        self.commands.append(body)
+        self._reply_for(body)  # apply side effects (site state etc.)
+        self.replies.append(None)  # no ack: applied silently, like the live firmware
+
+    def _drain_ack(self, timeout: float) -> bytes:
+        # the mock emulates the live old v3 firmware: :W/:H are applied
+        # silently, no ack is ever sent
+        raise LinkTimeout("mock mount does not ack fire-and-forget commands")
 
     def link_description(self) -> str:
         return f"mock://mount/{self.firmware}"

@@ -46,10 +46,12 @@ class Transport(ABC):
     def sendall(self, data: bytes) -> None: ...
 
     @abstractmethod
-    def read_reply(self) -> bytes:
+    def read_reply(self, timeout: float | None = None) -> bytes:
         """Read one ``'#'``-terminated reply (prefix and terminator included).
 
         Bytes past the terminator stay buffered for the next call.
+        ``timeout`` overrides the transport's default reply timeout for
+        this one call (used to drain an optional ack without blocking).
         """
 
     def describe(self) -> str:
@@ -76,8 +78,8 @@ class _StreamTransport(Transport):
         raw, self._buf = self._buf[: idx + 1], self._buf[idx + 1 :]
         return raw
 
-    def _deadline(self) -> float:
-        return time.monotonic() + self.timeout
+    def _deadline(self, timeout: float | None = None) -> float:
+        return time.monotonic() + (self.timeout if timeout is None else timeout)
 
 
 class TcpTransport(_StreamTransport):
@@ -127,22 +129,23 @@ class TcpTransport(_StreamTransport):
         except OSError as e:
             raise LinkError(f"send to mount failed: {e}") from e
 
-    def read_reply(self) -> bytes:
+    def read_reply(self, timeout: float | None = None) -> bytes:
         if self._sock is None:
             raise LinkError("tcp transport is not open")
-        deadline = self._deadline()
+        effective = self.timeout if timeout is None else timeout
+        deadline = self._deadline(timeout)
         while _REPLY_END not in self._buf:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LinkTimeout(
-                    f"no reply from {self.host}:{self.port} within {self.timeout}s"
+                    f"no reply from {self.host}:{self.port} within {effective}s"
                 )
             self._sock.settimeout(remaining)
             try:
                 chunk = self._sock.recv(4096)
             except TimeoutError as e:
                 raise LinkTimeout(
-                    f"no reply from {self.host}:{self.port} within {self.timeout}s"
+                    f"no reply from {self.host}:{self.port} within {effective}s"
                 ) from e
             except OSError as e:
                 raise LinkError(f"read from mount failed: {e}") from e
@@ -192,20 +195,21 @@ class UdpTransport(_StreamTransport):
         except OSError as e:
             raise LinkError(f"send to mount failed: {e}") from e
 
-    def read_reply(self) -> bytes:
+    def read_reply(self, timeout: float | None = None) -> bytes:
         if self._sock is None:
             raise LinkError("udp transport is not open")
-        deadline = self._deadline()
+        effective = self.timeout if timeout is None else timeout
+        deadline = self._deadline(timeout)
         while _REPLY_END not in self._buf:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LinkTimeout(
-                    f"no reply from {self.host}:{self.port} within {self.timeout}s"
+                    f"no reply from {self.host}:{self.port} within {effective}s"
                 )
             ready, _, _ = select.select([self._sock], [], [], remaining)
             if not ready:
                 raise LinkTimeout(
-                    f"no reply from {self.host}:{self.port} within {self.timeout}s"
+                    f"no reply from {self.host}:{self.port} within {effective}s"
                 )
             try:
                 chunk, _addr = self._sock.recvfrom(4096)
@@ -254,10 +258,10 @@ class AutoTransport(Transport):
             raise LinkError("auto transport is not open")
         self._active.sendall(data)
 
-    def read_reply(self) -> bytes:
+    def read_reply(self, timeout: float | None = None) -> bytes:
         if self._active is None:
             raise LinkError("auto transport is not open")
-        return self._active.read_reply()
+        return self._active.read_reply(timeout)
 
     def describe(self) -> str:
         if self._active is None:
