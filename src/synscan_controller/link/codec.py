@@ -10,11 +10,14 @@ its firmware implements):
   firmware 3.38+ / V4 firmware 4.38.06+).  Replies are *bare* payloads
   terminated by ``#`` (``042507#``, ``34AB,12CE#``, ``0#``), position is
   hex fractions of a revolution (``:E#``/``:e#``), tracking mode and
-  alignment are single raw chars (``:t#``/``:J#``), and location/time are
-  set with *binary* 8-byte commands (``:W``/``:H``).
+  alignment are single raw chars (``:t#``/``:J#``), location/time are
+  set with *binary* 8-byte commands (``:W``/``:H``), goto is the precise
+  ``:rXXXXXXXX,XXXXXXXX#`` and sync the precise ``:sXXXXXXXX,XXXXXXXX#``.
 * **v4 "ASCII" dialect** — the WiFi-adapter-era command set.  Replies are
   ``=``-prefixed (``=12:34:56#``), position is ASCII (``:GR#``/``:GD#``),
-  and location/time are ASCII setters (``:W``/``:S``/``:T``/``:h``/``:s``).
+  location/time are ASCII setters (``:W``/``:S``/``:T``/``:h``/``:s``),
+  goto is ``:Sr…#`` + ``:Sd…#`` + ``:MS#`` and sync ``:Sr…#`` + ``:Sd…#``
+  + ``:CM#`` (reply ``=0#``).
 
 Both dialects frame commands as ``:body#`` and use ``!code#`` error
 replies.  The dialect is auto-detected at connect time from the shape of
@@ -366,6 +369,19 @@ def cmd_goto_v3(ra_hours: float, dec_deg: float) -> bytes:
     return b"r" + format_ra_dec_hex_precise(ra_hours, dec_deg).encode("ascii")
 
 
+def cmd_sync_v3(ra_hours: float, dec_deg: float) -> bytes:
+    """v3 precise SYNC command body ``sXXXXXXXX,XXXXXXXX#``.
+
+    SSAP-F-160414V1-EN "Sync Commands": *Sync precise RA/DEC* uses the
+    identical payload format as the precise GOTO (``:r…#``) —
+    ``s%08X,%08X`` — and the mount acks with a bare ``#``.  (The standard
+    16-bit variant is ``:S34AB,12CE#``; we use the precise one to mirror
+    :func:`cmd_goto_v3`.)
+    """
+    validate_ra_dec(ra_hours, dec_deg)
+    return b"s" + format_ra_dec_hex_precise(ra_hours, dec_deg).encode("ascii")
+
+
 def cmd_set_target_ra_v4(ra_hours: float) -> bytes:
     """v4 ASCII ``SrHH:MM:SS#`` body — stage the target RA of a goto."""
     validate_ra(ra_hours)
@@ -523,6 +539,7 @@ V3_CMD_SLEWING = b"L"
 V3_CMD_SET_LOCATION = b"W"
 V3_CMD_SET_TIME = b"H"
 V3_CMD_GOTO_PRECISE = b"r"  # GOTO precise RA/DEC: r<ra 8 hex>,<dec 8 hex>
+V3_CMD_SYNC_PRECISE = b"s"  # Sync precise RA/DEC: s<ra 8 hex>,<dec 8 hex>
 
 V4_CMD_RA = b"GR"
 V4_CMD_DEC = b"GD"
@@ -533,6 +550,7 @@ V4_CMD_SLEWING = b"L"
 V4_CMD_SET_TARGET_RA = b"Sr"  # stage goto target RA: SrHH:MM:SS
 V4_CMD_SET_TARGET_DEC = b"Sd"  # stage goto target Dec: Sd±DD*MM'SS
 V4_CMD_GOTO = b"MS"  # slew to the staged :Sr/:Sd target
+V4_CMD_SYNC = b"CM"  # sync to the staged :Sr/:Sd target; reply =0# on success
 
 
 class ProtocolDialect(ABC):
@@ -566,6 +584,9 @@ class ProtocolDialect(ABC):
 
     @abstractmethod
     def goto_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None: ...
+
+    @abstractmethod
+    def sync_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None: ...
 
     @abstractmethod
     def push_site_and_time(
@@ -606,6 +627,10 @@ class V3Dialect(ProtocolDialect):
     def goto_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None:
         # one precise GOTO command; the mount acks with a bare '#'
         send(cmd_goto_v3(ra_hours, dec_deg))
+
+    def sync_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None:
+        # one precise SYNC command (:s<ra>,<dec>); the mount acks with a bare '#'
+        send(cmd_sync_v3(ra_hours, dec_deg))
 
     def push_site_and_time(
         self,
@@ -648,6 +673,15 @@ class V4Dialect(ProtocolDialect):
         send(cmd_set_target_ra_v4(ra_hours))
         send(cmd_set_target_dec_v4(dec_deg))
         send(V4_CMD_GOTO)
+
+    def sync_target(self, send: Send, *, ra_hours: float, dec_deg: float) -> None:
+        # stage the target, then sync to it: :SrHH:MM:SS# :Sd±DD*MM'SS# :CM#
+        # (SynScan App Protocol; :CM# replies =0# on success, e.g. =1# if refused)
+        send(cmd_set_target_ra_v4(ra_hours))
+        send(cmd_set_target_dec_v4(dec_deg))
+        payload = send(V4_CMD_SYNC)
+        if payload not in ("", "0"):
+            raise ProtocolError(f"mount refused sync (:CM# replied ={payload}#)")
 
     def push_site_and_time(
         self,

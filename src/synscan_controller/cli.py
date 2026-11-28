@@ -8,6 +8,8 @@ Commands::
     synscan-controller disconnect   # close the link
     synscan-controller status       # RA/Dec, tracking, alignment, slewing
     synscan-controller goto 12.5 45.5  # slew to RA 12.5 h, Dec +45.5 deg
+    synscan-controller align 2      # 2-star alignment: slew to each star, user
+                                    # centers it and confirms, then sync
     synscan-controller raw ':GR#'   # raw SynScan command passthrough
 
 ``main(argv, mount_factory=...)`` accepts a factory building a
@@ -22,6 +24,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from . import align as align_catalog
 from .config import Config, ConfigError, load_config
 from .link import (
     LinkError,
@@ -78,6 +81,14 @@ def build_parser() -> argparse.ArgumentParser:
     goto.add_argument("ra", help="right ascension in decimal hours (0..24, e.g. 12.5)")
     goto.add_argument(
         "dec", help="declination in decimal degrees (-90..+90, e.g. +45.5)"
+    )
+    align_cmd = sub.add_parser(
+        "align",
+        help="1/2/3-star alignment: slew to each alignment star, center it in the "
+        "eyepiece/camera, confirm in the CLI, then sync the mount on it",
+    )
+    align_cmd.add_argument(
+        "stars", type=int, choices=(1, 2, 3), help="number of alignment stars (1, 2 or 3)"
     )
     return parser
 
@@ -252,6 +263,85 @@ def _cmd_goto(
             client.disconnect()
 
 
+def _alignment_state_text(stars: int) -> str:
+    return f"{stars}-star aligned" if stars > 0 else "not aligned"
+
+
+def _cmd_align(
+    config: Config,
+    factory: MountFactory,
+    count: int,
+    *,
+    poll_interval: float,
+    timeout: float,
+    input_fn: Callable[[str], str],
+) -> int:
+    """Walk the user through a 1/2/3-star alignment.
+
+    For each chosen star: slew (goto + wait_for_arrival), prompt the user to
+    center the star and confirm, then send the sync command of the detected
+    dialect.  ``q``/EOF at a prompt aborts; Ctrl-C propagates to ``main``.
+    """
+    client, owned = _ensure_client(config, factory)
+    try:
+        site = config.site
+        try:
+            stars = align_catalog.select_alignment_stars(
+                count,
+                now_utc=client.now(),
+                latitude=site.latitude,
+                longitude_east=site.longitude,
+            )
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        print(f"Starting {count}-star alignment ({client.dialect_name} protocol).")
+        done = 0
+        for i, star in enumerate(stars, start=1):
+            print(
+                f"[{i}/{count}] Slewing to {star.name}: "
+                f"RA {codec.format_hms(star.ra_hours % 24)} ({star.ra_hours:.4f} h), "
+                f"Dec {codec.format_dms(star.dec_deg)} ({star.dec_deg:.4f} deg)"
+            )
+            client.goto(star.ra_hours, star.dec_deg)
+            status = client.wait_for_arrival(poll_interval=poll_interval, timeout=timeout)
+            print(
+                f"[{i}/{count}] Arrived at {star.name}: "
+                f"RA {codec.format_hms(status.ra_hours)} ({status.ra_hours:.4f} h), "
+                f"Dec {codec.format_dms(status.dec_deg)} ({status.dec_deg:.4f} deg), "
+                f"slewing: {'yes' if status.slewing else 'no'}"
+            )
+            try:
+                answer = input_fn(
+                    f"[{i}/{count}] Center {star.name} in the eyepiece/camera, then "
+                    "press Enter to sync ('q' + Enter to abort): "
+                )
+            except EOFError:
+                answer = "q"  # no stdin (non-interactive): abort like 'q'
+            if answer.strip().lower() in ("q", "quit", "abort"):
+                state = _alignment_state_text(client.get_alignment_stars())
+                print(
+                    f"Alignment aborted after {done} of {count} star(s) synced; "
+                    f"mount reports: {state}."
+                )
+                return 1
+            client.sync(star.ra_hours, star.dec_deg)  # dialect-specific sync command
+            done += 1
+            print(f"[{i}/{count}] Synced on {star.name}.")
+        status = client.get_status()
+        note = ""
+        if client.dialect_name == "v3" and count > 1:
+            note = " (v3 firmware only reports aligned/not-aligned)"
+        print(
+            f"Alignment complete: mount reports "
+            f"{_alignment_state_text(status.alignment_stars)}{note}."
+        )
+        return 0
+    finally:
+        if owned:
+            client.disconnect()
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -259,6 +349,7 @@ def main(
     config: Config | None = None,
     slew_poll_interval: float = 1.0,
     slew_timeout: float = 300.0,
+    input_fn: Callable[[str], str] | None = None,
 ) -> int:
     args = build_parser().parse_args(argv)
     factory: MountFactory = mount_factory or build_client
@@ -285,12 +376,25 @@ def main(
                 poll_interval=slew_poll_interval,
                 timeout=slew_timeout,
             )
+        if args.cmd == "align":
+            return _cmd_align(
+                cfg,
+                factory,
+                args.stars,
+                poll_interval=slew_poll_interval,
+                timeout=slew_timeout,
+                input_fn=input_fn if input_fn is not None else input,
+            )
     except LinkError as e:
         print(f"link error: {e}", file=sys.stderr)
         return 1
     except ProtocolError as e:
         print(f"protocol error: {e}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        # e.g. Ctrl-C at an align prompt: abort cleanly with a clear state
+        print("aborted by user (Ctrl-C)", file=sys.stderr)
+        return 130
     parser = build_parser()
     parser.print_help()
     return 0

@@ -15,6 +15,10 @@ The mock
 * answers the standard command set of its firmware dialect from its
   mutable state (``ra_hours``, ``dec_deg``, ``tracking_rate_qas``,
   ``tracking_mode``, ``alignment_stars``, ``slewing``, ``version``);
+* emulates sync: the sync command of its dialect (v3 ``:sXXXXXXXX,XXXXXXXX#``,
+  v4 ``:CM#`` after staging with ``:Sr…#``/``:Sd…#``) records the synced
+  position in :attr:`syncs` and adds one alignment star (capped at 3), so
+  the alignment query (``:J#``/``:j#``) reflects the syncs;
 * emulates goto: the goto command of its dialect (v3 ``:rXXXXXXXX,XXXXXXXX#``,
   v4 ``:Sr…#`` + ``:Sd…#`` + ``:MS#``) starts a slew (``slewing=True``), and
   arrival is reported by the slewing query (``:L#``) only after
@@ -128,6 +132,8 @@ class MockMount(MountClient):
         self.sent: list[bytes] = []
         #: Command bodies sent by the client (``b"GR"`` etc.).
         self.commands: list[bytes] = []
+        #: (ra_hours, dec_deg) of every sync command received.
+        self.syncs: list[tuple[float, float]] = []
         #: Raw reply bytes the mock produced.
         self.replies: list[bytes] = []
         self.connect_count = 0
@@ -185,6 +191,13 @@ class MockMount(MountClient):
         self.ra_hours, self.dec_deg = self._target_ra, self._target_dec
         return False
 
+    def _record_sync(self, ra_hours: float, dec_deg: float) -> None:
+        """Emulate one sync: remember the synced position and count one
+        alignment star (the mount caps at a 3-star alignment)."""
+        self.syncs.append((ra_hours, dec_deg))
+        self.ra_hours, self.dec_deg = ra_hours, dec_deg
+        self.alignment_stars = min(3, self.alignment_stars + 1)
+
     # -- scriptable reply dispatch ------------------------------------------
 
     def _reply_for(self, command: bytes) -> bytes:
@@ -214,6 +227,14 @@ class MockMount(MountClient):
             except codec.ProtocolError:
                 return _error(3)  # invalid character
             self._start_slew(ra, dec)
+            return _bare("")
+        if command.startswith(codec.V3_CMD_SYNC_PRECISE) and len(command) == 18:
+            # :s<ra 8 hex>,<dec 8 hex># — precise SYNC RA/DEC, bare '#' ack
+            try:
+                ra, dec = codec.parse_ra_dec_hex_precise(command[1:].decode("ascii"))
+            except codec.ProtocolError:
+                return _error(3)  # invalid character
+            self._record_sync(ra, dec)
             return _bare("")
         if command.startswith(codec.V3_CMD_SET_LOCATION) and len(command) == 9:
             self.site_state["location_bytes"] = command[1:]
@@ -260,6 +281,10 @@ class MockMount(MountClient):
             # :MS# — slew to the staged :Sr/:Sd target
             self._start_slew(self._target_ra, self._target_dec)
             return _ok("")
+        if command == codec.V4_CMD_SYNC:
+            # :CM# — sync to the staged :Sr/:Sd target; '=0#' on success
+            self._record_sync(self._target_ra, self._target_dec)
+            return _ok("0")
         if command == codec.V4_CMD_RA:
             return _ok(codec.format_hms(self.ra_hours))
         if command == codec.V4_CMD_DEC:
